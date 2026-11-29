@@ -541,6 +541,33 @@ def _high_shape(correlation):
     return correlation is not None and correlation >= 0.95
 
 
+def _event_evidence_issue(experiment, channel_name, config, features, threshold_ambiguous, evidence):
+    metadata = (features or {}).get("metadata") or {}
+    latency = {k: v for k, v in metadata.items() if "latency" in k or "lag" in k}
+    if latency:
+        evidence["physical_response_latency"] = latency
+    if experiment == "thermal":
+        evidence.update(waveform_only=True, physical_response_lag_possible=True)
+        return "thermal_response_is_not_clock_evidence"
+    if latency:
+        return "physical_response_latency_is_not_clock_evidence"
+    if threshold_ambiguous:
+        return "event_threshold_timing_ambiguous"
+    common_load = experiment == "tensile" and str(channel_name).lower() in {"force", "load", "stress", "strain"}
+    if not common_load and config.get("confirmed_same_event") is not True:
+        return "same_event_confirmation_required"
+    return None
+
+
+def _publish_event_clock(clock, method, reason, candidate, uncertainty, evidence):
+    if clock.get("confirmed") is False:
+        return _decision(method, "clock_explicitly_unconfirmed", candidate=candidate,
+                         uncertainty=uncertainty, evidence=evidence)
+    if method == "scan_span":
+        evidence["published_clock"] = "wall_span"
+    return _decision(method, reason, dt=candidate, candidate=candidate, uncertainty=uncertainty, evidence=evidence)
+
+
 def _resolve_scan_span(frames, source, features, evidence, experiment):
     clock = source.get("clock") or {}
     numbers, problem = _scan_clock_numbers(clock)
@@ -613,7 +640,8 @@ def _resolve_scan_span(frames, source, features, evidence, experiment):
             t_mid_nominal, values, nominal_time, nominal_time + 40.0, dt_nominal, source_t, load_y, kind, gap)
         measured.append(dict(
             id=signal.get("id"), onset_index=onset_index, dt_wall=dt_wall, dt_nominal=dt_nominal,
-            r_wall=r_wall, r_nominal=r_nominal, positive=_onset_is_positive(signal, wall_onset)))
+            r_wall=r_wall, r_nominal=r_nominal, positive=_onset_is_positive(signal, wall_onset),
+            threshold_ambiguous=wall_onset["threshold_timing_ambiguous"] or nominal_onset["threshold_timing_ambiguous"]))
     if controls:
         evidence["control_signals"] = controls
     if not measured:
@@ -643,9 +671,13 @@ def _resolve_scan_span(frames, source, features, evidence, experiment):
     separable = abs(chosen["r_wall"] - chosen["r_nominal"]) >= 0.1 if wall_ok and nominal_ok else False
     publish = bool(chosen["positive"]) and wall_ok and nominal_ok and not separable
     if publish:
-        evidence["published_clock"] = "wall_span"
-        return _decision("scan_span", "scan_span_wall_clock", dt=chosen["dt_wall"], candidate=chosen["dt_wall"],
-                         uncertainty=float(abs(chosen["dt_wall"] - chosen["dt_nominal"])), evidence=evidence)
+        uncertainty = abs(chosen["dt_wall"] - chosen["dt_nominal"])
+        evidence["uncertainty_basis"] = "absolute_wall_and_nominal_offset_difference"
+        reason = _event_evidence_issue(channel.get("experiment", experiment), channel_name, config, features,
+                                       external["threshold_timing_ambiguous"] or chosen["threshold_ambiguous"], evidence)
+        if reason:
+            return _decision("scan_span", reason, candidate=chosen["dt_wall"], uncertainty=uncertainty, evidence=evidence)
+        return _publish_event_clock(clock, "scan_span", "scan_span_wall_clock", chosen["dt_wall"], uncertainty, evidence)
     reason = "scan_span_clocks_separable" if wall_ok or nominal_ok else "scan_span_shape_below_threshold"
     return _decision("scan_span", reason, candidate=chosen["dt_wall"], evidence=evidence)
 
@@ -697,6 +729,10 @@ def resolve_clock(frames, source, features=None, experiment="generic"):
     interval = evidence["frame_interval_s"]
     clock = source.get("clock") or {}
     method = clock.get("method")
+    if method in {None, "event", "scan_span"} and clock.get("confirmed") is False:
+        evidence["clock_confirmed"] = False
+        if isinstance(clock.get("evidence"), str) and clock["evidence"].strip():
+            evidence["confirmation_note"] = clock["evidence"]
     if method in {"offset", "shared"}:
         if clock.get("confirmed") is not True or not isinstance(clock.get("evidence"), str) or not clock["evidence"].strip():
             return _decision(method, "explicit_clock_confirmation_required", evidence=evidence)
@@ -804,25 +840,9 @@ def resolve_clock(frames, source, features=None, experiment="generic"):
         return _decision(method, "frame_interval_unavailable", candidate=candidate, uncertainty=uncertainty, evidence=evidence)
     if max(candidates) - min(candidates) > interval + 1e-12:
         return _decision(method, "conflicting_feature_events", candidate=candidate, uncertainty=uncertainty, evidence=evidence)
-    metadata = (features or {}).get("metadata") or {}
-    latency_keys = {k: v for k, v in metadata.items() if "latency" in k or "lag" in k}
-    if latency_keys:
-        evidence["physical_response_latency"] = latency_keys
-    if experiment == "thermal":
-        evidence["waveform_only"] = True
-        evidence["physical_response_lag_possible"] = True
-        return _decision(method, "thermal_response_is_not_clock_evidence", candidate=candidate,
-                         uncertainty=uncertainty, evidence=evidence)
-    if latency_keys:
-        return _decision(method, "physical_response_latency_is_not_clock_evidence", candidate=candidate,
-                         uncertainty=uncertainty, evidence=evidence)
-    if threshold_ambiguous:
-        return _decision(method, "event_threshold_timing_ambiguous", candidate=candidate,
-                         uncertainty=uncertainty, evidence=evidence)
-    common_load = experiment == "tensile" and str(channel_name).lower() in {"force", "load", "stress", "strain"}
-    if not common_load and config.get("confirmed_same_event") is not True:
-        return _decision(method, "same_event_confirmation_required", candidate=candidate,
-                         uncertainty=uncertainty, evidence=evidence)
+    reason = _event_evidence_issue(experiment, channel_name, config, features, threshold_ambiguous, evidence)
+    if reason:
+        return _decision(method, reason, candidate=candidate, uncertainty=uncertainty, evidence=evidence)
     if config.get("elastic_xcorr") is True and retained:
         primary = min(retained, key=lambda index: abs(signal_events[index]["candidate_dt_s"] - candidate))
         load_kind = channel.get("kind", "continuous")
@@ -834,8 +854,7 @@ def resolve_clock(frames, source, features=None, experiment="generic"):
         if report["veto"]:
             return _decision(method, "elastic_xcorr_disagreement", candidate=candidate,
                              uncertainty=uncertainty, evidence=evidence)
-    return _decision(method, "common_event_onset", dt=candidate, candidate=candidate,
-                     uncertainty=uncertainty, evidence=evidence)
+    return _publish_event_clock(clock, method, "common_event_onset", candidate, uncertainty, evidence)
 
 
 def _phase_context(t, values, experiment, kind, tolerance, max_gap_s):

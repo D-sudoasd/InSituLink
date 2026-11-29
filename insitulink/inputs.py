@@ -413,7 +413,8 @@ def _frame_rows(records, config, base_dir, origin, *, starts=None, exposures=Non
         elif filled_by_scan_span:
             with localcontext() as context:
                 context.prec = 50
-                start = scan["start"] + Decimal(index) * scan_step
+                # The span covers the acquisition sequence, including file boundaries.
+                start = scan["start"] + Decimal(i) * scan_step
             reconstructed.append(i)
         if exposure is None and period is not None:
             exposure = period[0]
@@ -531,6 +532,7 @@ def _hdf5_frames(config, base_dir):
             else:
                 raw_starts, starts = [], []
             period = _period(config)
+            scan = _scan_span(config)
             finite = [i for i, value in enumerate(starts) if value is not None]
             if finite and finite[-1] >= data_count:
                 raise InputError("Frame timestamps reference indices beyond the physical detector frame count",
@@ -541,7 +543,7 @@ def _hdf5_frames(config, base_dir):
             dropped = []
             frame_config = config
             count_source = "frame_count" if "frame_count" in config else "finite_timestamps"
-            if (stamp is not None and stamp.ndim == 0 and finite and requested_count != 1
+            if (scan is None and stamp is not None and stamp.ndim == 0 and finite and requested_count != 1
                     and (period is not None or "frame_count" not in config)):
                 if period is None:
                     raise InputError("A scalar acquisition start requires confirmed constant-period reconstruction for multiple frames",
@@ -563,7 +565,7 @@ def _hdf5_frames(config, base_dir):
                     raise InputError("Frame metadata requires a bounded positive frame_count")
                 dropped = list(range(count, len(starts)))
                 raw_starts = raw_starts[:count] + [None] * max(0, count - len(raw_starts))
-            elif period is not None:
+            elif period is not None or scan is not None:
                 count = requested_count
                 count = _number(count, "frame_count")
                 if count < 1 or count != int(count) or count > _MAX_METADATA_ROWS:

@@ -6,12 +6,14 @@ Numbers are planted. This file does not read beamtime arrays.
 import json
 import tempfile
 import unittest
+from decimal import Decimal
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
 
 from insitulink.numerics import resolve_clock
-from insitulink.workflow import run
+from insitulink.workflow import resume, run
 from strainlink.time_align import resolve_event_dt
 
 
@@ -123,6 +125,136 @@ class SectorClockTests(unittest.TestCase):
 
 
 class ScanSpanTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec("h5py"), "h5py is needed for HDF5 metadata")
+    def test_hdf5_scan_span_preserves_physical_count_and_measured_timestamps(self):
+        import h5py
+        from insitulink.errors import InputError
+        from insitulink.inputs import read_frames
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "detector.h5"
+            with h5py.File(path, "w") as handle:
+                handle.create_dataset("data", shape=(4, 2, 2), dtype="u2")
+            config = {"type": "hdf5", "path": str(path), "data_dataset": "/data", "start_dataset": "/start",
+                      "scan_span": {"confirmed": True, "start_s": 10, "end_s": 16, "exposure_s": 0.4, "n": 4}}
+            rows, meta = read_frames(config, root)
+            self.assertEqual(meta["data_frame_count"], 4)
+            self.assertEqual(meta["frame_count_source"], "data_dataset")
+            self.assertEqual([row["t_mid_s"] for row in rows], [10.2, 12.2, 14.2, 16.2])
+            self.assertEqual([row["frame_index"] for row in rows], [0, 1, 2, 3])
+            with self.assertRaises(InputError) as count_error:
+                read_frames({**config, "scan_span": {**config["scan_span"], "n": 5}}, root)
+            self.assertEqual(count_error.exception.code, "scan_span_count_mismatch")
+            with h5py.File(path, "a") as handle:
+                handle["start"] = 10.0
+            with self.assertRaises(InputError) as time_error:
+                read_frames(config, root)
+            self.assertEqual(time_error.exception.code, "scan_span_conflicts_with_measured_times")
+
+    def test_wall_times_follow_acquisition_order_across_file_local_indices(self):
+        from insitulink.inputs import read_frames
+
+        with tempfile.TemporaryDirectory() as temp:
+            frames, metadata = read_frames({
+                "data": [{"source_file": path, "frame_index": index}
+                         for path, index in [("first.h5", 8), ("first.h5", 9),
+                                             ("next.h5", 0), ("next.h5", 1)]],
+                "scan_span": {"confirmed": True, "start_s": 10, "end_s": 16,
+                              "exposure_s": 0.4, "n": 4},
+            }, Path(temp))
+
+        self.assertEqual([f["frame_index"] for f in frames], [8, 9, 0, 1])
+        self.assertEqual([f["t_start_s"] for f in frames], [10, 12, 14, 16])
+        self.assertEqual(metadata["nonmonotonic_rows"], [])
+        self.assertEqual(metadata["duplicate_time_rows"], [])
+
+    def test_run_uses_nonzero_detector_origin_for_scan_span(self):
+        _, source, features = scan_span_case()
+        origin = Decimal("1700000000.000000123")
+        span = {**source["clock"], "start_s": str(origin), "end_s": str(origin + 185)}
+        values = features["signals"][0]["values"]
+        request = {
+            "schema_version": 1, "experiment": "tensile",
+            "frames": {"data": [{"frame_index": i, "eps_hkl": v} for i, v in enumerate(values)],
+                       "scan_span": {"confirmed": True, **span}},
+            "sources": [{"id": "mechanics", "time_column": "t",
+                         "data": [{"t": str(origin + Decimal(str(t))), "force": y}
+                                  for t, y in zip(source["t_s"], source["channels"]["force"]["values"])],
+                         "channels": [{"name": "force", "unit": "N"}], "clock": span}],
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "request.json"
+            path.write_text(json.dumps(request), encoding="utf-8")
+            status = run(path, root / "out")
+            self.assertEqual(status["status"], "completed", status["issues"])
+            decision = status["decisions"]["mechanics"]
+            self.assertEqual(decision["reason"], "scan_span_wall_clock")
+            self.assertAlmostEqual(decision["dt_s"], -26.16809433962264, places=9)
+            self.assertAlmostEqual(decision["evidence"]["dt_wall_s"], decision["dt_s"], places=9)
+            self.assertAlmostEqual(decision["evidence"]["local_dt_wall_s"], decision["local_dt_s"], places=9)
+            self.assertEqual(Decimal(decision["evidence"]["time_coordinates"]["frame_origin_s"]), origin)
+
+            request["sources"][0]["clock"]["confirmed"] = False
+            path.write_text(json.dumps(request), encoding="utf-8")
+            pending = resume(root / "out")
+            self.assertEqual(pending["status"], "needs_input")
+            self.assertFalse(pending["ready_for_integration"])
+            self.assertIsNone(pending["decisions"]["mechanics"]["dt_s"])
+            self.assertAlmostEqual(pending["decisions"]["mechanics"]["candidate_dt_s"], decision["dt_s"], places=9)
+            records = json.loads((root / "out" / "frame_records.json").read_text(encoding="utf-8"))["frames"]
+            self.assertEqual(len(records), len(values))
+            self.assertTrue(all(r["devices"]["mechanics"]["parameters"]["force"]["mid"] is None for r in records))
+
+    def test_wall_span_keeps_thermal_and_unconfirmed_waveforms_as_candidates(self):
+        for experiment, channel_experiment, reason in (
+                ("thermal", None, "thermal_response_is_not_clock_evidence"),
+                ("tensile", "thermal", "thermal_response_is_not_clock_evidence"),
+                ("generic", None, "same_event_confirmation_required")):
+            with self.subTest(experiment=experiment, channel_experiment=channel_experiment):
+                frames, source, features = scan_span_case()
+                if channel_experiment:
+                    source["channels"]["force"]["experiment"] = channel_experiment
+                if reason.startswith("thermal"):
+                    source["clock"]["confirmed_same_event"] = True
+                decision = resolve_clock(frames, source, features, experiment)
+                self.assertEqual(decision["status"], "needs_input")
+                self.assertEqual(decision["reason"], reason)
+                self.assertIsNone(decision["dt_s"])
+                self.assertAlmostEqual(decision["candidate_dt_s"], -26.16809433962264, places=9)
+                self.assertNotIn("published_clock", decision["evidence"])
+
+    def test_explicitly_unconfirmed_device_retains_each_waveform_candidate(self):
+        frames, source, features, _ = event_fixture()
+        examples = [(frames, source, features, 4.0), (*scan_span_case(), -26.16809433962264)]
+        for frames, source, features, expected in examples:
+            with self.subTest(method=source["clock"]["method"]):
+                source["clock"].update(confirmed=False, evidence="Source log records candidate-only synchronization")
+                decision = resolve_clock(frames, source, features, "tensile")
+                self.assertEqual(decision["status"], "needs_input")
+                self.assertIsNone(decision["dt_s"])
+                self.assertAlmostEqual(decision["candidate_dt_s"], expected, places=9)
+                self.assertEqual(decision["reason"], "clock_explicitly_unconfirmed")
+                self.assertEqual(decision["evidence"]["confirmation_note"], source["clock"]["evidence"])
+                self.assertNotIn("published_clock", decision["evidence"])
+
+    def test_wall_span_high_shape_cannot_resolve_noise_sensitive_load_onset(self):
+        frames, source, features = scan_span_case()
+        force = np.maximum(np.asarray(source["t_s"]) - 5.0, 0)
+        force[:8] = [0.0, 0.3, -0.3, 0.2, -0.4, 0.0, 0.2, 0.0]
+        source["channels"]["force"]["values"] = force.tolist()
+        source["clock"].update(confirmed=False, evidence="Independent clock is unavailable")
+        decision = resolve_clock(frames, source, features, "tensile")
+        self.assertEqual(decision["reason"], "event_threshold_timing_ambiguous")
+        self.assertIsNone(decision["dt_s"])
+        self.assertIsNotNone(decision["candidate_dt_s"])
+        self.assertTrue(decision["evidence"]["source_event"]["threshold_timing_ambiguous"])
+        self.assertGreaterEqual(decision["evidence"]["shape_r_wall"], 0.95)
+        self.assertGreaterEqual(decision["evidence"]["shape_r_nominal"], 0.95)
+        self.assertFalse(decision["evidence"]["clock_confirmed"])
+        self.assertEqual(decision["evidence"]["confirmation_note"], source["clock"]["evidence"])
+
     def test_scan_span_publishes_wall_clock_and_period_uncertainty(self):
         frames, source, features = scan_span_case()
         result = resolve_clock(frames, source, features, "tensile")
@@ -143,6 +275,15 @@ class ScanSpanTests(unittest.TestCase):
 
 
 class ContinuationTests(unittest.TestCase):
+    def test_explicitly_unconfirmed_device_does_not_inherit_parent_offset(self):
+        from insitulink.workflow_inputs import apply_continuation
+
+        decision, source, frames = _continuation_parts(5.0, reason="onset_missing")
+        source["clock"]["confirmed"] = False
+        result = apply_continuation(decision, source, frames)
+        self.assertEqual(result["status"], "needs_input")
+        self.assertIsNone(result["dt_s"])
+
     def test_continuation_requires_an_explicit_field(self):
         from insitulink.workflow_inputs import apply_continuation
 

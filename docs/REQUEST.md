@@ -145,6 +145,10 @@ HDF5 身份检查解析别名及外链，并对支持的 VDS 保留逻辑索引�
 
 只在整段起点都缺失时填补。只要已有任一实测起点，或同时确认了 constant_period，就整段拒绝，不混用两套时间。
 
+扫描跨多个原始文件时，公式中的 `i` 按帧表采集顺序从 0 递增。文件内的 `frame_index` 单独保留作物理寻址。HDF5 帧栈没有实测起点时也可声明 `frames.scan_span`，`n` 必须与保留的物理帧数一致。时钟方法 `scan_span` 的 `start_s` 和 `end_s` 使用与帧表一致的探测器时间坐标，允许非零起点。判定记录中的 `dt_wall_s` 和 `dt_nominal_s` 使用已发布偏移的坐标约定，对应的 `local_dt_wall_s` 和 `local_dt_nominal_s` 使用两设备各自的相对起点。
+
+如果实验记录只认可设备偏移为候选，在该设备的 `sources[].clock` 中设置 `"confirmed": false`；可用 `evidence` 记录依据。对 `event` 和 `scan_span`，程序仍估计候选并保存可用的对时证据，`dt_s` 留空，交接等待确认。该设置也阻止子扫描继承父扫描偏移。`frames.scan_span.confirmed` 仅确认探测器一侧的扫描时间重建。两种事件方法都检查所选通道的实验类型和信号延迟；温度与衍射的波形延迟保留为候选，通用事件需要确认属于同一物理事件。
+
 特征信号可声明 role 为 sector 或 control，并在 clock 里给出 min_elastic_strain。只有持续的正向信号能进入 Δt。收缩是对照，不能否决。两个正向信号的起点差超过一个实测帧间隔时，各自在自己的 Δt 上与载荷做弹性窗相关；恰好一个达到 0.9 才发布，两个都达到则 conflicting_feature_events，Δt 为 null。应变通道可以带 stuck、sign_or_runaway、offset_removed、large_vs_crosshead。这些标志不把横梁位移或 eps_hkl 写进应变列。应力与力/面积不一致时 needs_input，不另算一列应力。记录外的帧保留 frame_index，应力和应变为空，不抄最后一点。
 
 ```json

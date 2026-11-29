@@ -146,6 +146,10 @@ def local_source(source, frames):
                            "frame_time_s": time_relative_s(pair.get("frame_time_s"), origin),
                            "source_time_s": time_relative_s(pair.get("source_time_s"), external_origin)}
                           if isinstance(pair, dict) else pair for pair in clock["pairs"]]
+    elif method == "scan_span":
+        for key in ("start_s", "end_s"):
+            if clock.get(key) is not None:
+                clock[key] = time_relative_s(clock[key], origin)
     result["clock"] = clock
     return result
 
@@ -173,6 +177,10 @@ def public_decision(decision, source, frames):
         evidence["anchor_offsets_local_s"] = evidence["anchor_offsets_s"]
         evidence["anchor_offsets_s"] = [clock_offset_public_s(value, origin, external_origin)
                                         for value in evidence["anchor_offsets_s"]]
+    for key in ("dt_wall_s", "dt_nominal_s"):
+        if key in evidence:
+            evidence["local_" + key] = evidence[key]
+            evidence[key] = clock_offset_public_s(evidence[key], origin, external_origin)
     for event in evidence.get("signal_events", []):
         if event.get("candidate_dt_s") is not None:
             event["candidate_local_dt_s"] = event["candidate_dt_s"]
@@ -301,7 +309,7 @@ def apply_continuation(decision, source, frames):
     if not isinstance(decision, dict) or not isinstance(source, dict):
         return decision
     clock = source.get("clock")
-    if not isinstance(clock, dict) or "continuation_of" not in clock:
+    if not isinstance(clock, dict) or "continuation_of" not in clock or clock.get("confirmed") is False:
         return decision
     continuation_of = clock.get("continuation_of")
     if not isinstance(continuation_of, str) or continuation_of == "":
