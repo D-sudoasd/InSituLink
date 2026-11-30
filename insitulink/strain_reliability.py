@@ -78,14 +78,14 @@ def _units_match(left, right) -> bool:
     return isinstance(left_unit, str) and left_unit == right_unit
 
 
-def strain_reliability(channels: dict) -> dict:
+def strain_reliability(channels: dict, *, strain_name: str | None = None) -> dict:
     """Return {"flags": [...], "evaluated": bool}.
 
     channels maps a name to {"values": sequence, "unit": str, "role": optional}.
     """
     if not isinstance(channels, dict):
         raise ValueError("channels must map names to channel records")
-    strain = _strain_series(channels)
+    strain = _strain_series(channels) if strain_name is None else _channel_series(channels.get(strain_name))
     if strain is None or strain.size < 5:
         return {"flags": [], "evaluated": False}
 
@@ -165,11 +165,12 @@ def stress_identity(stress, force, area) -> str | None:
         else:
             expanded.append(series)
     stress_values, force_values, area_values = expanded
+    if np.any(np.isfinite(area_values) & (area_values <= 0)):
+        return "stress_identity_unresolved"
     usable = (
         np.isfinite(stress_values)
         & np.isfinite(force_values)
         & np.isfinite(area_values)
-        & (area_values != 0.0)
     )
     if not np.any(usable):
         return "stress_identity_unresolved"
@@ -196,3 +197,61 @@ def stress_identity(stress, force, area) -> str | None:
     if float(np.median(relative)) > 0.02:
         return "stress_identity_unresolved"
     return None
+
+
+_FORCE_N = {"nN": 1e-9, "uN": 1e-6, "mN": 1e-3, "N": 1., "kN": 1e3, "MN": 1e6}
+_AREA_MM2 = {"nm2": 1e-12, "um2": 1e-6, "mm2": 1., "cm2": 100., "m2": 1e6}
+_STRESS_MPA = {"Pa": 1e-6, "kPa": 1e-3, "MPa": 1., "GPa": 1e3}
+
+
+def _unit_symbol(unit):
+    return unit.strip().replace("µ", "u").replace("μ", "u").replace("²", "2").replace("^2", "2")
+
+
+def _stress_scale(unit):
+    if unit in _STRESS_MPA:
+        return _STRESS_MPA[unit]
+    force, _, area = unit.partition("/")
+    if force.strip() in _FORCE_N and area.strip() in _AREA_MM2:
+        return _FORCE_N[force.strip()] / _AREA_MM2[area.strip()]
+    return None
+
+
+def _stress_issue(channels):
+    """Compare in MPa = N/mm², leaving every published channel in its declared unit."""
+    names = ("stress", "force", "area")
+    if any(name not in channels for name in names):
+        return None
+    units = {name: channels[name]["unit"] for name in names}
+    stress, force, area = (_unit_symbol(units[name]) for name in names)
+    scales = (_stress_scale(stress), _FORCE_N.get(force), _AREA_MM2.get(area))
+    if None in scales:
+        return {"code": "stress_identity_unresolved", "units": units,
+                "message": "Cannot compare stress with force/area using the declared units."}
+    series = [np.asarray(channels[name]["values"], dtype=float) * scale for name, scale in zip(names, scales)]
+    if stress_identity(*series):
+        return {"code": "stress_identity_unresolved", "units": units,
+                "message": "Stress could not be verified against force and positive cross-sectional area."}
+    return None
+
+
+def check_mechanical_samples(channels, name, samples, phases):
+    """Attach channel-specific quality to samples before frame validity and phase are published."""
+    role = channels[name].get("role")
+    is_strain = name != "eps_hkl" and (name == "strain" or role == "strain")
+    if not is_strain and name != "stress" and role != "stress":
+        return None
+    reliability = strain_reliability(channels, strain_name=name) if is_strain else None
+    issue = _stress_issue(channels) if name == "stress" else None
+    for sample, phase in zip(samples, phases):
+        provenance = sample.setdefault("provenance", {"time_coordinate": "source_local_seconds"})
+        if provenance.get("midpoint", {}).get("status") == "outside_record":
+            sample["flags"].append("outside_record")
+        if reliability is not None:
+            provenance["strain_reliability"] = reliability
+            sample["flags"].extend(reliability["flags"])
+        if issue:
+            sample.update(mid=None, mean=None, min=None, max=None, valid=False)
+            sample["flags"].append(issue["code"])
+            phase.update(midpoint="unknown", phases=[], crosses_phase=False, unsupported=True)
+    return issue
