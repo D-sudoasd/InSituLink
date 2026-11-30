@@ -68,6 +68,43 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("data:image/png;base64,", html)
         self.assertNotIn('<script src="http', html)
 
+    def test_raw_readiness_follows_selection_independently_of_parameter_validity(self):
+        import h5py
+        with h5py.File(self.root / "raw.h5", "w") as handle:
+            handle.create_dataset("images", shape=(2, 2, 2), dtype="u2")
+        raw = {"source_file": "raw.h5", "dataset": "images"}
+        rows = [{**raw, "frame_index": 0, "t_start_s": 0, "exposure_s": 1},
+                {"frame_index": 1, "t_start_s": 9, "exposure_s": 1}]
+        clock = {"method": "shared", "confirmed": True, "evidence": "Same test trigger and origin"}
+        config = {"schema_version": 1, "frames": {"data": rows},
+                  "sources": [{"id": "load", "data": [{"time": 0, "force": 1}, {"time": 1, "force": 2}],
+                               "channels": [{"name": "force", "unit": "N"}], "clock": clock}]}
+        request, output = self.root / "request.json", self.root / "out"
+        request.write_text(json.dumps(config), encoding="utf-8")
+        state = run(request, output)
+        handoff = self.load(output / "handoff.json")
+        self.assertEqual((state["status"], state["n_valid_analysis"]), ("completed", 1))
+        self.assertEqual(len(handoff["selected_frame_uids"]), 2)
+        self.assertFalse(handoff["ready_for_integration"])
+        self.assertFalse(handoff["raw_identity_verified"])
+        self.assertEqual(handoff["raw_source_issues"][0]["frame_uid"], handoff["selected_frame_uids"][1])
+
+        config["analysis"] = {"frame_indices": [0]}
+        request.write_text(json.dumps(config), encoding="utf-8")
+        selected = resume(output)
+        self.assertTrue(selected["ready_for_integration"])
+        self.assertTrue(selected["raw_identity_verified"])
+
+        del config["analysis"]
+        rows[1].update(raw)
+        clock["confirmed"] = False
+        request.write_text(json.dumps(config), encoding="utf-8")
+        pending = resume(output)
+        self.assertEqual(pending["status"], "needs_input")
+        self.assertFalse(pending["ready_for_integration"])
+        self.assertTrue(pending["raw_identity_verified"])
+        self.assertEqual(pending["raw_source_issues"], [])
+
     def test_thermal_candidate_is_not_published_as_clock_zero(self):
         request, output = self.example("thermal")
         status = run(request, output)
@@ -245,7 +282,6 @@ class PipelineTest(unittest.TestCase):
 
     def test_hdf5_timestamps_cannot_manufacture_nonexistent_frames(self):
         import h5py
-        import numpy as np
         request, output = self.example("multi")
         with h5py.File(request.parent / "detector.h5", "w") as handle:
             handle.create_dataset("pixels", shape=(1, 2, 2), dtype="u2")

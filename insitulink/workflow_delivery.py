@@ -99,8 +99,8 @@ def _records(table, sources, state):
 
 def prepare_delivery(state, table):
     raw_issues = []
-    active = [row for row in table if row.get("valid_analysis")]
-    for row in active:
+    selected = [row for row in table if row.get("selected")]
+    for row in selected:
         path = row.get("source_file")
         if not path or not Path(path).is_file():
             raw_issues.append({"frame_uid": row.get("frame_uid"), "source_file": path,
@@ -109,9 +109,10 @@ def prepare_delivery(state, table):
             raw_issues.append({"frame_uid": row.get("frame_uid"), "source_file": path,
                                "reason": "raw_identity_invalid", "details": row.get("identity_issues", [])})
     state["raw_source_issues"] = raw_issues
-    state["raw_identity_verified"] = bool(active) and all(row.get("identity_status") == "verified" for row in active)
+    state["raw_identity_verified"] = bool(selected) and all(row.get("identity_status") == "verified" for row in selected)
     state["identity_verification"] = state.get("identity_validation", {})
-    state["ready_for_integration"] = state["status"] == "completed" and bool(active) and not raw_issues
+    state["ready_for_integration"] = (state["status"] == "completed" and any(row.get("valid_analysis") for row in selected)
+                                      and not raw_issues)
     next_actions(state)
 
 

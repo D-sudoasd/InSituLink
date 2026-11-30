@@ -183,26 +183,58 @@ def _alive(pid):
         return True
 
 
-@contextmanager
-def output_lock(output):
-    path = Path(output) / ".insitulink.lock"
+def _reserve_writer_marker(path):
+    """Keep older PID-file writers out; the caller already owns the OS lock."""
     for _ in range(2):
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-            break
+            path.mkdir()
+            return
         except FileExistsError:
+            if path.is_dir():
+                # An empty marker from an interrupted current writer is safe to reuse.
+                if path.is_symlink() or any(path.iterdir()):
+                    raise InputError("Cannot verify the existing output lock directory", "output_locked")
+                return
             try:
                 owner = json.loads(path.read_text(encoding="utf-8"))
-                if _alive(int(owner["pid"])):
-                    raise InputError("Another process owns this result directory", "output_locked", pid=owner["pid"])
-                path.unlink()
-            except (ValueError, KeyError, OSError) as exc:
+                pid = owner["pid"]
+                if type(pid) is not int or pid <= 0:
+                    raise ValueError("Invalid lock owner PID")
+            except FileNotFoundError:
+                continue
+            except (ValueError, TypeError, KeyError, OSError) as exc:
                 raise InputError("Cannot verify the existing output lock", "output_locked") from exc
-    else:
-        raise InputError("Result directory lock changed during acquisition", "output_locked")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"pid": os.getpid()}, stream)
-        yield
-    finally:
-        path.unlink(missing_ok=True)
+            if _alive(pid):
+                raise InputError("Another process owns this result directory", "output_locked", pid=pid)
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+    raise InputError("Result directory lock changed during acquisition", "output_locked")
+
+
+@contextmanager
+def output_lock(output):
+    """Serialize recovery and delivery on a stable file, also across process exit."""
+    output = Path(output)
+    lockfile = output / ".insitulink" / "writer.lock"
+    lockfile.parent.mkdir(exist_ok=True)
+    # Keep the inode between runs. Closing the handle releases ownership, even
+    # on a crash; unlinking it could allow two writers to lock different inodes.
+    with lockfile.open("a+b") as guard:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                guard.seek(0)
+                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise InputError(f"Cannot acquire exclusive access to the result directory: {exc}", "output_locked") from exc
+        marker = output / ".insitulink.lock"
+        _reserve_writer_marker(marker)
+        try:
+            yield
+        finally:
+            marker.rmdir()
