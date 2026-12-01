@@ -43,17 +43,51 @@ def digest(value):
     return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
 
 
+_WIN_RETRY_ERRNOS = frozenset({5, 32, 33})
+_REPLACE_RETRY_DELAYS = (0.02, 0.04, 0.08, 0.16, 0.32)
+
+
+def _is_retryable_replace_error(exc, path):
+    if path.is_dir():
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in _WIN_RETRY_ERRNOS
+    return os.name == "nt" or getattr(exc, "errno", None) in _WIN_RETRY_ERRNOS
+
+
+def _replace_with_retry(source, target):
+    for delay in (*_REPLACE_RETRY_DELAYS, None):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as exc:
+            if delay is None or not _is_retryable_replace_error(exc, target):
+                raise
+            time.sleep(delay)
+
+
 def atomic_text(path, content):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=".insitulink-", dir=path.parent)
+    fd_owned = False
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as stream:
+            fd_owned = True
             stream.write(content)
-        os.replace(temporary, path)
+        _replace_with_retry(temporary, path)
     finally:
+        if not fd_owned:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
         if os.path.exists(temporary):
-            os.unlink(temporary)
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def write_json(path, value):
