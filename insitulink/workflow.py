@@ -176,6 +176,8 @@ def _table(frames, sources, decisions, issues, experiment):
                         sampled[index], phases[index] = values, phase
                 except InputError as exc:
                     issues.append({"source_id": source["id"], "channel": name, **exc.as_dict()})
+                    for index in usable:
+                        sampled[index]["flags"] = [exc.code]
             issue = check_mechanical_samples(source["channels"], name, sampled, phases)
             if issue:
                 issues.append({**issue, "source_id": source["id"], "channel": name})
@@ -357,8 +359,11 @@ def _run_locked(request_path, output, prepared):
                 row["valid_analysis"] = False
                 row["frame_flags"].append("source_input_unavailable")
         state["n_valid_analysis"] = sum(row["valid_analysis"] for row in table)
-        verify = lambda: _verify_run_inputs(files, output, request, base, frames, metadata, identity_context,
-                                            state["frame_metadata_sha256"], feature_storage)
+        def verify():
+            _verify_run_inputs(
+                files, output, request, base, frames, metadata, identity_context,
+                state["frame_metadata_sha256"], feature_storage,
+            )
         state["status"] = "needs_input" if any(item.get("code") != "no_required_channels" for item in state["issues"]) else "completed"
         if not state["n_valid_analysis"] and state["status"] == "completed":
             state["status"] = "needs_input"

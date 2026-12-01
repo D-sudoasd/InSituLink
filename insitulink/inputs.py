@@ -28,9 +28,16 @@ _UNITS = {
 _MAX_METADATA_ROWS = 10_000_000
 
 
-def _path(value, base_dir):
+def resolve_input_path(value, base_dir, *, code="invalid_path", field=None,
+                       message="An input path must be a nonempty string"):
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        raise InputError(message, code=code, **({"field": field} if field else {}))
     path = Path(value).expanduser()
     return (path if path.is_absolute() else Path(base_dir) / path).resolve(strict=False)
+
+
+def _path(value, base_dir):
+    return resolve_input_path(value, base_dir)
 
 
 def _text(value):
@@ -49,6 +56,8 @@ def canonical_source_file(value, base_dir) -> str | None:
 def _number(value, label, *, missing=False):
     if _missing(value) and missing:
         return None
+    if isinstance(value, (bool, np.bool_)):
+        raise InputError(f"{label} must be numeric", value=str(value))
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -239,10 +248,14 @@ def _records(config, base_dir, *, with_row_numbers=False, table_bytes=None):
                             break
                         if not values:
                             continue
+                        if len(values) > len(header):
+                            raise InputError(
+                                f"CSV row {number} has {len(values)} columns, expected at most {len(header)}",
+                                code="invalid_table_row", row_number=number,
+                                expected_columns=len(header), actual_columns=len(values), source_file=str(path),
+                            )
                         row = dict(zip(header, values))
                         row.update({key: None for key in header[len(values):]})
-                        if len(values) > len(header):
-                            row[None] = values[len(header):]
                         rows.append(row)
                         row_numbers.append(number)
             elif suffix == ".json":
@@ -260,10 +273,20 @@ def _records(config, base_dir, *, with_row_numbers=False, table_bytes=None):
                     sheet = book[config["sheet"]] if "sheet" in config else book.active
                     data = iter(sheet.iter_rows(values_only=True))
                     header = next(data, ())
-                    if any(_missing(key) for key in header) or len(set(header)) != len(header):
-                        raise InputError("XLSX requires unique, nonempty column names")
+                    empty = [i for i, key in enumerate(header) if _missing(key)]
+                    normalized = [None if _missing(key) else _text(key) for key in header]
+                    duplicates = list(dict.fromkeys(
+                        key for i, key in enumerate(normalized) if key is not None and key in normalized[:i]
+                    ))
+                    if not header or empty or duplicates:
+                        raise InputError(
+                            "XLSX requires unique, nonempty column names; "
+                            f"duplicate columns: {duplicates}; empty column positions: {empty}",
+                            code="invalid_table_header", duplicate_columns=duplicates,
+                            empty_column_positions=empty, source_file=str(path),
+                        )
                     kept = [(number, row) for number, row in enumerate(data, 2) if any(not _missing(v) for v in row)]
-                    rows = [dict(zip(header, row)) for _, row in kept]
+                    rows = [dict(zip(normalized, row)) for _, row in kept]
                     row_numbers = [number for number, _ in kept]
                 finally:
                     book.close()
@@ -425,12 +448,21 @@ def _frame_rows(records, config, base_dir, origin, *, starts=None, exposures=Non
         dataset = row.get(columns["dataset"])
         item = {name: _raw_value(value) for name, value in row.items()}
         # CSV numerical features remain usable by the feature-alignment stage.
+        reserved_columns = {
+            columns["id"], columns["source_file"], columns["dataset"],
+            columns["start"], columns["exposure"], columns["frame_index"],
+            "original_id",
+        }
         for name, value in row.items():
+            if name in reserved_columns:
+                continue
             if isinstance(value, Decimal) or (isinstance(value, str) and value.strip()):
                 try:
-                    item[name] = float(value)
+                    number = float(value)
                 except ValueError:
-                    pass
+                    continue
+                if math.isfinite(number):
+                    item[name] = number
         row_provenance = {**provenance, "raw_value": _raw_value(raw_starts[i]),
                           "source_row_number": row_numbers[i],
                           "reconstructed": was_reconstructed or filled_by_scan_span,
@@ -685,6 +717,8 @@ def read_source(config: dict, base_dir: Path, *, table_bytes=None) -> dict:
             value = row[column]
             if _missing(value):
                 values.append(np.nan)
+            elif isinstance(value, (bool, np.bool_)):
+                raise InputError(f"Channel {name}, row {i} must be numeric")
             else:
                 try:
                     values.append(float(value))

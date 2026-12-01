@@ -17,7 +17,7 @@ from scipy.optimize import least_squares
 from scipy.signal import find_peaks, peak_widths
 
 from .errors import InputError
-from .inputs import canonical_source_file
+from .inputs import canonical_source_file, resolve_input_path
 
 
 AXES = {"d_A", "q_A^-1", "two_theta_deg"}
@@ -38,13 +38,12 @@ def _positive(value, name):
 
 
 def _path(value, base_dir, role):
-    if not isinstance(value, (str, Path)) or not str(value):
-        raise InputError(f"Supply a {role} path", "preview_missing_input", field=role)
-    path = Path(value)
-    path = path if path.is_absolute() else base_dir / path
+    path = resolve_input_path(
+        value, base_dir, code="preview_missing_input", field=role, message=f"Supply a {role} path",
+    )
     if not path.is_file():
         raise InputError(f"Missing {role}: {path}", "preview_missing_file", path=str(path), role=role)
-    return path.resolve()
+    return path
 
 
 def _identity(frame):

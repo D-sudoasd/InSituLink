@@ -164,16 +164,25 @@ class Stages:
 def _alive(pid):
     if os.name == "nt":
         import ctypes
-        kernel = ctypes.windll.kernel32
-        kernel.OpenProcess.restype = ctypes.c_void_p
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+
+        ctypes.set_last_error(0)
         handle = kernel.OpenProcess(0x1000, False, pid)
         if not handle:
-            return kernel.GetLastError() == 5
+            return ctypes.get_last_error() == 5
         try:
-            code = ctypes.c_ulong()
-            return not kernel.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)) or code.value == 259
+            code = wintypes.DWORD()
+            return not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value == 259
         finally:
-            kernel.CloseHandle(ctypes.c_void_p(handle))
+            kernel.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -218,7 +227,7 @@ def output_lock(output):
     """Serialize recovery and delivery on a stable file, also across process exit."""
     output = Path(output)
     lockfile = output / ".insitulink" / "writer.lock"
-    lockfile.parent.mkdir(exist_ok=True)
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
     # Keep the inode between runs. Closing the handle releases ownership, even
     # on a crash; unlinking it could allow two writers to lock different inodes.
     with lockfile.open("a+b") as guard:
@@ -237,4 +246,7 @@ def output_lock(output):
         try:
             yield
         finally:
-            marker.rmdir()
+            try:
+                marker.rmdir()
+            except FileNotFoundError:
+                pass

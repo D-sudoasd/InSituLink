@@ -10,15 +10,12 @@ from pathlib import Path
 import numpy as np
 
 from .errors import InputError
-from .inputs import _records, canonical_source_file
+from .inputs import _records, canonical_source_file, resolve_input_path
 from .storage import FileDigests
 
 
 def input_path(value, base):
-    if not isinstance(value, (str, Path)) or not str(value):
-        raise InputError("An input path must be a nonempty string", "invalid_path")
-    path = Path(value).expanduser()
-    return (path if path.is_absolute() else base / path).resolve()
+    return resolve_input_path(value, base)
 
 
 def table_snapshot(config, base, files):

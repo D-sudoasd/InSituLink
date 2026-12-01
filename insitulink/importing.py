@@ -12,13 +12,13 @@ import re
 from uuid import uuid4
 
 from .errors import InputError
-from .inputs import _records, _time_settings, read_frames, read_source, referenced_paths
+from .inputs import _records, _time_settings, read_frames, read_source, referenced_paths, resolve_input_path
 from .storage import atomic_text, json_value
 
 
 SCHEMA = "insitulink.prepare.v1"
 PROFILE_SCHEMA = "insitulink.import.profile.v1"
-_HDF = {".h5", ".hdf5", ".nxs", ".nx5"}
+_HDF = {".h5", ".hdf5", ".hdf", ".nxs", ".nx5"}
 
 
 def _load_profile(path):
@@ -192,9 +192,14 @@ def prepare(frames_path, source_paths, output, *, profile_path=None, experiment=
     frame_config["path"] = str(frames_path)
     frame_config.setdefault("type", "hdf5" if frames_path.suffix.lower() in _HDF else "table")
     if frame_config["type"] == "table":
-        raw_root = Path(frame_config.get("source_root") or frames_path.parent)
         profile_base = profile_path.parent if profile_path else frames_path.parent
-        frame_config["source_root"] = str((raw_root if raw_root.is_absolute() else profile_base / raw_root).resolve())
+        source_root = frame_config.get("source_root")
+        if source_root is not None:
+            if not isinstance(source_root, str) or not source_root.strip():
+                raise InputError("Profile frames.source_root must be a nonempty string", "invalid_import_profile", field="frames.source_root")
+            frame_config["source_root"] = str(resolve_input_path(source_root, profile_base))
+        else:
+            frame_config["source_root"] = str(frames_path.parent.resolve())
     _time_config(frame_config, frame_time_unit, frame_time_start)
     try:
         previews["frames"] = _hdf_preview(frame_config) if frame_config["type"] == "hdf5" else _table_preview(frame_config)

@@ -36,7 +36,15 @@ def _physical_keys(source):
         return []
     if source.get("candidates"):
         return list(dict.fromkeys(key for item in source["candidates"] for key in _physical_keys(item)))
-    return [(os.path.normcase(source["source_file"]), source.get("object_address", source.get("dataset")), source["frame_index"])]
+    address = source.get("object_address", source.get("dataset"))
+    keys = [(os.path.normcase(source["source_file"]), address, source["frame_index"])]
+    try:
+        st = os.stat(source["source_file"])
+    except OSError:
+        st = None
+    if st is not None and st.st_ino != 0:
+        keys.append((("inode", st.st_dev, st.st_ino), address, source["frame_index"]))
+    return keys
 
 
 def _uid(row, context, assets, namespace):
@@ -52,7 +60,8 @@ def _uid(row, context, assets, namespace):
         row["identity_scope"] = "physical_path"
         row["identity_basis"] = "hdf5_object_address" if "object_address" in source else "file_frame_index"
         return digest({"source_file": os.path.normcase(source["source_file"]), **component, "frame_index": source["frame_index"]})[:24]
-    if row.get("source_file"):
+    declared_source_file = row.get("source_file")
+    if isinstance(declared_source_file, (str, Path)) and str(declared_source_file).strip():
         # An unverified/missing physical source must not acquire a stronger identity.
         row["identity_scope"] = "declared_path"
         row["identity_basis"] = "unverified_locator"

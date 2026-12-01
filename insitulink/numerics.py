@@ -139,7 +139,7 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
         if a == b:
             full = mid is not None
             if not full and not flags:
-                flags.append("nonfinite" if np.any((t == a) & ~np.isfinite(y)) else "gap")
+                flags.append("nonfinite" if point_status == "nonfinite" else "gap")
             rows.append(dict(mid=mid, mean=mid, min=mid, max=mid, coverage=float(full),
                              valid=full, flags=flags, provenance=provenance))
             continue
@@ -303,7 +303,7 @@ def _onset(t, values, valid, baseline_n, min_run, k_sigma, direction, max_gap_s=
                     first = i - min_run + 1
                     if good[first - 1] and t[first] - t[first - 1] <= max_gap:
                         candidates.append((float(t[first]), float(t[first] - t[first - 1])))
-                    elif t[first] - t[first - 1] > max_gap:
+                    else:
                         gap_candidate = True
                     break
             else:
@@ -890,17 +890,20 @@ def _phase_context(t, values, experiment, kind, tolerance, max_gap_s):
             raise InputError("Phase tolerance must be nonnegative", "invalid_tolerance")
     changed = supported & (np.abs(slopes) > threshold)
     first_change = int(np.flatnonzero(changed)[0]) if changed.any() else None
+    broken = changed | ~supported
+    first_break = int(np.flatnonzero(broken)[0]) if broken.any() else None
     up, down = {"thermal": ("heating", "cooling"), "tensile": ("loading", "unloading")}.get(
         experiment, ("increasing", "decreasing"))
     return dict(t=t, y=y, kind=kind, gap=gap, dt=dt, slopes=slopes, supported=supported,
-                changed=changed, first_change=first_change, threshold=threshold, up=up, down=down,
+                changed=changed, first_change=first_change, first_break=first_break,
+                threshold=threshold, up=up, down=down,
                 rounding=rounding, tolerance_source="estimated_noise" if tolerance is None else "declared")
 
 
 def _phase_labels(context, query):
     t, y, kind, gap = (context[k] for k in ("t", "y", "kind", "gap"))
     dt, slopes, supported, changed = (context[k] for k in ("dt", "slopes", "supported", "changed"))
-    first_change, threshold, up, down = (context[k] for k in ("first_change", "threshold", "up", "down"))
+    first_break, threshold, up, down = (context[k] for k in ("first_break", "threshold", "up", "down"))
     result = []
     for q in query:
         if not np.isfinite(q) or _point(t, y, q, kind, gap) is None:
@@ -916,11 +919,11 @@ def _phase_labels(context, query):
             if node > 0 and t[node] == q and changed[node - 1]:
                 result.append(up if slopes[node - 1] > 0 else down)
             else:
-                result.append("baseline" if first_change is None or q < t[first_change + 1] else "hold")
+                result.append("baseline" if first_break is None or q < t[first_break + 1] else "hold")
             continue
         if not supported[i]:
             result.append("unknown")
-        elif first_change is None or i < first_change:
+        elif first_break is None or i < first_break:
             result.append("baseline")
         elif slopes[i] > threshold:
             result.append(up)
