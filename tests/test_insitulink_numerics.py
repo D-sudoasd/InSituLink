@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 
 from insitulink.errors import InputError
-from insitulink.numerics import _onset, label_phases, resolve_clock, sample_channel
+from insitulink.numerics import _array, _onset, label_phases, resolve_clock, sample_channel
 
 
 class ExposureTests(unittest.TestCase):
@@ -492,6 +492,51 @@ class PhaseTests(unittest.TestCase):
             label_phases([0, 1, 2, 3, 4], [10, 10, np.nan, 30, 30], [0.5, 2.0, 3.5], kind="step"),
             ["baseline", "unknown", "hold"],
         )
+
+    def test_booleans_are_rejected_across_numeric_arrays_and_clock_settings(self):
+        for bad in ([False, True], [0.0, np.bool_(True)], np.array([False, True]),
+                    np.array([1.0, np.bool_(True)], dtype=object)):
+            with self.subTest(bad=bad), self.assertRaises(InputError) as caught:
+                _array(bad, "values")
+            self.assertEqual(caught.exception.code, "invalid_numeric")
+
+        with self.assertRaises(InputError):
+            sample_channel([0.0, 1.0], [0.0, 1.0], [0.0], [1.0], max_gap_s=True)
+
+        frames, source, features = fixture()
+        source["clock"] = {"method": "offset", "offset_s": 4, "uncertainty_s": True,
+                           "confirmed": True, "evidence": "Manual check"}
+        with self.assertRaises(InputError) as caught:
+            resolve_clock(frames, source, features)
+        self.assertEqual(caught.exception.code, "invalid_numeric")
+
+        frames, source, features = fixture()
+        source["clock"] = {"method": "anchors", "tolerance_s": True,
+                           "pairs": [{"frame_time_s": 0.0, "source_time_s": 4.0}]}
+        with self.assertRaises(InputError) as caught:
+            resolve_clock(frames, source, features)
+        self.assertEqual(caught.exception.code, "invalid_numeric")
+
+        for updates in ({"min_run": True}, {"baseline_samples": True}, {"k_sigma": True}, {"min_elastic_strain": True}):
+            with self.subTest(updates=updates):
+                frames, source, features = fixture()
+                source["clock"].update(updates)
+                with self.assertRaises(InputError):
+                    resolve_clock(frames, source, features, "tensile")
+
+        frames, source, features = fixture()
+        source["clock"] = {"method": "scan_span", "start_s": False, "end_s": True,
+                           "exposure_s": False, "n": len(frames), "nominal_period_s": True}
+        decision = resolve_clock(frames, source, features, "tensile")
+        self.assertEqual(decision["status"], "needs_input")
+        self.assertIsNone(decision["dt_s"])
+        self.assertEqual(decision["reason"], "scan_span_invalid")
+
+        frames, source, features = fixture()
+        source["clock"] = {"method": "scan_span", "start_s": 0.0, "end_s": 39.0,
+                           "exposure_s": 0.2, "n": np.bool_(True), "nominal_period_s": 1.0}
+        decision_n = resolve_clock(frames, source, features, "tensile")
+        self.assertEqual(decision_n["reason"], "scan_span_invalid")
 
 
 if __name__ == "__main__":

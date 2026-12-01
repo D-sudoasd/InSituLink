@@ -162,6 +162,8 @@ class Stages:
 
 
 def _alive(pid):
+    if type(pid) is not int or pid <= 0 or pid > 0xFFFFFFFF:
+        return False
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes

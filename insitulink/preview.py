@@ -28,9 +28,11 @@ _FRAME_PROVENANCE_FIELDS = frozenset({"source_file_declared", "dataset_declared"
 
 
 def _positive(value, name):
+    if isinstance(value, (bool, np.bool_)):
+        raise InputError(f"{name} must be a positive finite number", "preview_invalid_config", field=name)
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise InputError(f"{name} must be a positive finite number", "preview_invalid_config", field=name)
     if not np.isfinite(number) or number <= 0:
         raise InputError(f"{name} must be a positive finite number", "preview_invalid_config", field=name)
@@ -98,6 +100,7 @@ def fit_peak(axis, intensity, window, *, snr_min=5.0):
     The uncertainty is a residual-based local covariance estimate, not an
     instrument-calibration uncertainty. Multiple resolved maxima are rejected.
     """
+    snr_min = _positive(snr_min, "snr_min")
     x = np.asarray(axis, dtype=float)
     y = np.asarray(intensity, dtype=float)
     keep = np.isfinite(x) & np.isfinite(y) & (x >= window["lower"]) & (x <= window["upper"])
@@ -192,6 +195,8 @@ def _spectra(config, frames, base_dir, source_bytes=None):
         path = _path(entry.get("path"), base_dir, "spectrum")
         delimiter = entry.get("delimiter", config.get("delimiter", "," if path.suffix.lower() == ".csv" else None))
         skip = entry.get("skiprows", config.get("skiprows", config.get("header_rows", 0)))
+        if isinstance(skip, (bool, np.bool_)):
+            raise InputError("skiprows must be a nonnegative integer", "preview_invalid_config")
         if source_bytes is not None and str(path) not in source_bytes:
             raise InputError("Captured spectrum bytes are missing", "preview_missing_snapshot", path=str(path))
         try:
@@ -219,7 +224,7 @@ def _images(config, frames, base_dir, output_dir):
     if type(config["correct_solid_angle"]) is not bool:
         raise InputError("correct_solid_angle must be boolean", "preview_invalid_config")
     polarization = config["polarization_factor"]
-    if polarization is not None and (isinstance(polarization, bool) or not isinstance(polarization, (int, float)) or
+    if polarization is not None and (isinstance(polarization, (bool, np.bool_)) or not isinstance(polarization, (int, float)) or
                                      not np.isfinite(polarization) or abs(polarization) > 1):
         raise InputError("polarization_factor must be null or between -1 and 1", "preview_invalid_config")
     geometry = _path(config.get("geometry"), base_dir, "geometry")
@@ -251,7 +256,7 @@ def _images(config, frames, base_dir, output_dir):
         dependencies.append({"path": str(mask_path), "role": "mask"})
     sector = config.get("azimuth_range")
     if sector is not None and (not isinstance(sector, (list, tuple)) or len(sector) != 2 or
-                               not all(isinstance(v, (int, float)) and np.isfinite(v) for v in sector) or sector[0] >= sector[1]):
+                               not all(not isinstance(v, (bool, np.bool_)) and isinstance(v, (int, float)) and np.isfinite(v) for v in sector) or sector[0] >= sector[1]):
         raise InputError("azimuth_range must be an increasing pair in degrees", "preview_invalid_config")
     npt = config.get("npt", 1500)
     if type(npt) is not int or npt < 12:
@@ -379,7 +384,7 @@ def extract_features(config: dict, frames: list[dict], base_dir: Path, output_di
     if not frames:
         raise InputError("No frames supplied for preview", "preview_missing_frames")
     for frame in frames:
-        if not isinstance(frame, dict) or type(frame.get("frame_index")) is not int or frame["frame_index"] < 0 or not isinstance(frame.get("t_mid_s"), (int, float)) or not np.isfinite(frame["t_mid_s"]):
+        if not isinstance(frame, dict) or type(frame.get("frame_index")) is not int or frame["frame_index"] < 0 or isinstance(frame.get("t_mid_s"), (bool, np.bool_)) or not isinstance(frame.get("t_mid_s"), (int, float)) or not np.isfinite(frame["t_mid_s"]):
             raise InputError("Every preview frame needs frame_index and finite t_mid_s", "preview_invalid_frame")
         if config["type"] == "images" and not frame.get("source_file"):
             raise InputError("Image preview needs a raw source_file for every frame", "preview_missing_input", field="source_file")
@@ -408,7 +413,7 @@ def extract_features(config: dict, frames: list[dict], base_dir: Path, output_di
     for w in windows:
         if not isinstance(w, dict) or not isinstance(w.get("id"), str) or not w["id"] or w["id"] in ids:
             raise InputError("Every window needs a unique peak id", "preview_invalid_windows")
-        if not all(isinstance(w.get(k), (int, float)) and np.isfinite(w[k]) for k in ("lower", "upper")) or w["lower"] >= w["upper"]:
+        if not all(not isinstance(w.get(k), (bool, np.bool_)) and isinstance(w.get(k), (int, float)) and np.isfinite(w[k]) for k in ("lower", "upper")) or w["lower"] >= w["upper"]:
             raise InputError("Window bounds must be finite and increasing", "preview_invalid_windows")
         ids.add(w["id"])
     rows, signals, issues, baselines = [], [], [], {}

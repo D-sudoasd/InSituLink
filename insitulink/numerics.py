@@ -6,12 +6,30 @@ extrapolates, or stretches an input clock.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 
 from .errors import InputError
 
 
+def _contains_bool(values):
+    if isinstance(values, (bool, np.bool_)):
+        return True
+    if isinstance(values, np.ndarray):
+        if values.dtype.kind == "b":
+            return True
+        if values.dtype == object:
+            return any(_contains_bool(item) for item in values.flat)
+        return False
+    if isinstance(values, Sequence) and not isinstance(values, (str, bytes, bytearray)):
+        return any(_contains_bool(item) for item in values)
+    return False
+
+
 def _array(values, name):
+    if _contains_bool(values):
+        raise InputError(f"{name} must be numeric", "invalid_numeric", field=name)
     try:
         result = np.asarray(values, dtype=float)
     except (ValueError, TypeError) as exc:
@@ -29,9 +47,11 @@ def _clock(values, name="t_s"):
 
 
 def _finite(value, name):
+    if isinstance(value, (bool, np.bool_)):
+        raise InputError(f"{name} must be finite", "invalid_numeric", field=name)
     try:
         number = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise InputError(f"{name} must be finite", "invalid_numeric", field=name) from exc
     if not np.isfinite(number):
         raise InputError(f"{name} must be finite", "invalid_numeric", field=name)
@@ -224,6 +244,8 @@ def _frame_clock_metadata(frames):
     interior missing frame would measure a multi-frame duration instead.
     """
     def number(value):
+        if isinstance(value, (bool, np.bool_)):
+            return float("nan")
         try:
             return float(value)
         except (ValueError, TypeError, OverflowError):
@@ -350,7 +372,7 @@ def _event_measurement(t, values, valid, baseline_n, min_run, k_sigma, direction
 
 def _shape_correlation(times, values, t0, t1, dt, load_t, load_y, kind, gap):
     paired_signal, paired_load = [], []
-    for time, value in zip(np.asarray(times, dtype=float), np.asarray(values, dtype=float)):
+    for time, value in zip(_array(times, "times"), _array(values, "values")):
         if time < t0 or time > t1 or not np.isfinite(value):
             continue
         load = _point(load_t, load_y, float(time) + float(dt), kind, gap)
@@ -397,7 +419,7 @@ def _min_elastic_strain(config, clock):
 
 
 def _onset_is_positive(signal, event):
-    values = np.asarray(signal.get("values", []), dtype=float)
+    values = _array(signal.get("values", []), "values")
     index = int(event["row_index"])
     if index < 0 or index >= len(values) or not np.isfinite(values[index]):
         return False
@@ -405,7 +427,7 @@ def _onset_is_positive(signal, event):
 
 
 def _reaches_elastic_strain(signal, min_level):
-    values = np.asarray(signal.get("values", []), dtype=float)
+    values = _array(signal.get("values", []), "values")
     finite = values[np.isfinite(values)]
     return bool(finite.size) and float(np.max(finite)) >= float(min_level)
 
@@ -503,9 +525,13 @@ def _sector_shape_gate(candidates, uncertainties, sampling_widths, signal_events
 
 
 def _event_settings(config):
+    raw_baseline = config.get("baseline_samples", 8)
+    raw_min_run = config.get("min_run", 3)
+    if isinstance(raw_baseline, (bool, np.bool_)) or isinstance(raw_min_run, (bool, np.bool_)):
+        raise InputError("Event sample counts must be integers", "invalid_event")
     try:
-        baseline_n = int(config.get("baseline_samples", 8))
-        min_run = int(config.get("min_run", 3))
+        baseline_n = int(raw_baseline)
+        min_run = int(raw_min_run)
     except (ValueError, TypeError, OverflowError) as exc:
         raise InputError("Event sample counts must be integers", "invalid_event") from exc
     k_sigma = _finite(config.get("k_sigma", 4), "k_sigma")
@@ -525,7 +551,7 @@ def _scan_clock_numbers(clock):
         exposure_s = _finite(clock["exposure_s"], "exposure_s")
         nominal_period_s = _finite(clock["nominal_period_s"], "nominal_period_s")
         raw_n = clock["n"]
-        if isinstance(raw_n, bool) or not isinstance(raw_n, (int, np.integer, float, np.floating)):
+        if isinstance(raw_n, (bool, np.bool_)) or not isinstance(raw_n, (int, np.integer, float, np.floating)):
             raise ValueError
         n = int(raw_n)
         if float(n) != float(raw_n):
@@ -584,10 +610,14 @@ def _resolve_scan_span(frames, source, features, evidence, experiment):
     evidence["clocks_stretched"] = False
     evidence["nominal_period_disagrees"] = bool(abs(nominal_period_s - wall_step) > 1e-12)
     for frame, wall_time in zip(frames, t_mid_wall):
-        try:
-            measured = float(frame.get("t_mid_s"))
-        except (TypeError, ValueError):
+        raw_measured = frame.get("t_mid_s")
+        if isinstance(raw_measured, (bool, np.bool_)):
             measured = float("nan")
+        else:
+            try:
+                measured = float(raw_measured)
+            except (TypeError, ValueError):
+                measured = float("nan")
         if not np.isfinite(measured) or abs(measured - float(wall_time)) > 1e-6:
             return _decision("scan_span", "scan_span_disagrees_with_measured_times", evidence=evidence)
     config = clock.get("event") if isinstance(clock.get("event"), dict) else (
@@ -685,6 +715,8 @@ def _resolve_scan_span(frames, source, features, evidence, experiment):
 def elastic_xcorr_veto(feature_t, feature_values, onset_s, load_t, load_values, candidate_dt_s,
                        frame_interval_s, max_gap_s=None, kind="continuous"):
     report = dict(veto=False, peak_r=None, peak_shift_s=None, percentile_95=None, at_edge=None, n_grid=0)
+    if isinstance(frame_interval_s, (bool, np.bool_)) or isinstance(candidate_dt_s, (bool, np.bool_)):
+        return report
     interval = float(frame_interval_s) if frame_interval_s is not None else float("nan")
     candidate = float(candidate_dt_s)
     if not np.isfinite(interval) or interval <= 0 or not np.isfinite(candidate):
@@ -787,15 +819,7 @@ def resolve_clock(frames, source, features=None, experiment="generic"):
     if channel is None:
         return _decision(method, "event_channel_missing", evidence=evidence)
     experiment = channel.get("experiment", experiment)
-    try:
-        baseline_n = int(config.get("baseline_samples", 8))
-        min_run = int(config.get("min_run", 3))
-    except (ValueError, TypeError, OverflowError) as exc:
-        raise InputError("Event sample counts must be integers", "invalid_event") from exc
-    k_sigma = _finite(config.get("k_sigma", 4), "k_sigma")
-    direction = config.get("direction")
-    if baseline_n < 2 or min_run < 1 or k_sigma <= 0 or direction not in {None, "rise", "fall"}:
-        raise InputError("Invalid event detection settings", "invalid_event")
+    baseline_n, min_run, k_sigma, direction = _event_settings(config)
     external, cause = _event_measurement(t, channel["values"], np.isfinite(_series(t, channel["values"])),
                                         baseline_n, min_run, k_sigma, direction, channel.get("max_gap_s"))
     if external is None:

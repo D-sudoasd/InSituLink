@@ -38,8 +38,12 @@ def _inline_features(frames):
         return {"rows": [], "signals": [], "metadata": {"method": "not_requested"}, "issues": []}
     values = []
     for frame in frames:
+        raw = frame.get("eps_hkl")
+        if isinstance(raw, (bool, np.bool_)):
+            values.append(float("nan"))
+            continue
         try:
-            values.append(float(frame.get("eps_hkl")))
+            values.append(float(raw))
         except (TypeError, ValueError):
             values.append(float("nan"))
     valid = [math.isfinite(value) and row.get("t_mid_s") is not None for row, value in zip(frames, values)]

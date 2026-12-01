@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from insitulink.errors import InputError
 from insitulink.demo import create_demo
-from insitulink.workflow import _table, inspect, resume, run
+from insitulink.workflow import _inline_features, _table, inspect, resume, run
 from insitulink.workflow_delivery import prepare_delivery
 
 
@@ -439,6 +439,34 @@ class PipelineTest(unittest.TestCase):
         self.assertTrue(unverified_state["ready_for_integration"])
         self.assertFalse(unverified_state["raw_identity_verified"])
         self.assertEqual(unverified_state["raw_source_issues"], [])
+
+    def test_boolean_eps_hkl_is_not_coerced_to_numeric_event_signal(self):
+        import numpy as np
+        inline = _inline_features([
+            {"t_mid_s": 0.0, "eps_hkl": False},
+            {"t_mid_s": 1.0, "eps_hkl": np.bool_(True)},
+        ])
+        self.assertEqual(inline["signals"][0]["valid"], [False, False])
+        self.assertTrue(all(np.isnan(value) for value in inline["signals"][0]["values"]))
+
+        frames = [{"frame_index": i, "t_start_s": float(i), "exposure_s": 0.5,
+                   "eps_hkl": i >= 8} for i in range(15)]
+        source_rows = [{"time": float(i), "force": 0.0 if i < 8 else 10.0 * (i - 7)} for i in range(15)]
+        request = self.root / "bool_eps.json"
+        request.write_text(json.dumps({
+            "schema_version": 1,
+            "experiment": "tensile",
+            "frames": {"data": frames},
+            "sources": [{"id": "mechanics", "data": source_rows,
+                         "channels": [{"name": "force", "unit": "N"}],
+                         "clock": {"method": "event", "channel": "force", "direction": "rise"}}],
+        }), encoding="utf-8")
+        output = self.root / "bool_eps_out"
+        status = run(request, output)
+        self.assertEqual(status["status"], "needs_input")
+        self.assertIsNone(status["decisions"]["mechanics"]["dt_s"])
+        self.assertNotEqual(status["decisions"]["mechanics"]["reason"], "common_event_onset")
+        self.assertFalse(self.load(output / "handoff.json")["ready_for_integration"])
 
 
 if __name__ == "__main__":

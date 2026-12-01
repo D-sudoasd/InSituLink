@@ -168,6 +168,32 @@ class SpectraPreviewTests(unittest.TestCase):
             entry["source_file"] = "RAW.H5"
         self.assertTrue(all(self.extract(config, frames)["signals"][0]["valid"]))
 
+    def test_boolean_config_and_window_bounds_are_rejected(self):
+        config, frames = self.series([2., 2.001])
+        with self.subTest(case="snr_min"):
+            bad = {**config, "snr_min": True}
+            with self.assertRaises(InputError) as raised:
+                self.extract(bad, frames)
+            self.assertEqual(raised.exception.code, "preview_invalid_config")
+
+        with self.subTest(case="wavelength_A"):
+            bad = {**config, "axis": "two_theta_deg", "wavelength_A": True}
+            with self.assertRaises(InputError) as raised:
+                self.extract(bad, frames)
+            self.assertEqual(raised.exception.code, "preview_invalid_config")
+
+        with self.subTest(case="windows"):
+            bad = {**config, "windows": [{"id": "peak_1", "lower": False, "upper": True}]}
+            with self.assertRaises(InputError) as raised:
+                self.extract(bad, frames)
+            self.assertEqual(raised.exception.code, "preview_invalid_windows")
+
+        with self.subTest(case="t_mid_s"):
+            bad_frames = [{**frames[0], "t_mid_s": False}, {**frames[1], "t_mid_s": True}]
+            with self.assertRaises(InputError) as raised:
+                self.extract(config, bad_frames)
+            self.assertEqual(raised.exception.code, "preview_invalid_frame")
+
 
 @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ("pyFAI", "fabio", "h5py")), "optional image dependencies unavailable")
 class ImagePreviewTests(unittest.TestCase):
@@ -216,6 +242,11 @@ class ImagePreviewTests(unittest.TestCase):
             with self.assertRaises(InputError) as raised:
                 extract_features(config, frames, base, base / "out")
             self.assertEqual(raised.exception.code, "preview_missing_correction")
+            config["mask"] = "mask.edf"
+            config["azimuth_range"] = [False, True]
+            with self.assertRaises(InputError) as raised:
+                extract_features(config, frames, base, base / "out")
+            self.assertEqual(raised.exception.code, "preview_invalid_config")
 
     def test_preview_path_expands_tilde_home_directory(self):
         with tempfile.TemporaryDirectory() as directory:

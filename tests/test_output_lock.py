@@ -103,3 +103,12 @@ class OutputLockTests(unittest.TestCase):
 
         self.assertTrue(_alive(os.getpid()))
         self.assertFalse(_alive(3_000_000_000))
+        self.assertFalse(_alive(2**32 + os.getpid()))
+
+    def test_alive_rejects_nonpositive_bool_and_out_of_range_pids(self):
+        from insitulink.storage import _alive
+
+        self.assertFalse(_alive(0))
+        self.assertFalse(_alive(-1))
+        self.assertFalse(_alive(True))
+        self.assertFalse(_alive(2**32 + os.getpid()))
