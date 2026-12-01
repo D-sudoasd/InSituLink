@@ -4,11 +4,12 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from insitulink.errors import InputError
-from insitulink.preview import extract_features, fit_peak
+from insitulink.preview import _path as preview_path, extract_features, fit_peak
 
 
 def peak(x, center, width=.018, height=100, eta=.35):
@@ -215,6 +216,16 @@ class ImagePreviewTests(unittest.TestCase):
             with self.assertRaises(InputError) as raised:
                 extract_features(config, frames, base, base / "out")
             self.assertEqual(raised.exception.code, "preview_missing_correction")
+
+    def test_preview_path_expands_tilde_home_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            target = base / "tilde_mask.edf"
+            target.write_bytes(b"mask")
+            env_key = "USERPROFILE" if os.name == "nt" else "HOME"
+            with patch.dict(os.environ, {env_key: str(base), "HOME": str(base)}):
+                resolved = preview_path("~/tilde_mask.edf", base / "other", "mask")
+            self.assertEqual(resolved, target.resolve())
 
 
 if __name__ == "__main__":

@@ -543,6 +543,55 @@ class InputsTest(unittest.TestCase):
         self.assertEqual(meta["exposure_unit_source"], "config.exposure_unit")
         self.assertEqual(rows[0]["time_provenance"]["exposure"]["raw_unit"], "ms")
 
+    def test_booleans_rejected_in_numeric_fields_and_channels(self):
+        with self.assertRaises(InputError):
+            read_frames({"data": [{"frame_index": True, "t_start_s": 0}]}, self.base)
+        with self.assertRaises(InputError):
+            read_source(self.source(data=[{"time": 0, "T": True}]), self.base)
+        with self.assertRaises(InputError):
+            read_source({
+                "id": "log",
+                "data": [{"time": 0, "T": 1}],
+                "channels": [{"name": "T", "unit": "K", "max_gap_s": True}],
+            }, self.base)
+
+    def test_csv_extra_columns_raise_input_error(self):
+        (self.base / "extra.csv").write_text("frame_id,t_start_s\nf0,0,unexpected\n", encoding="utf-8")
+        with self.assertRaises(InputError) as caught:
+            read_frames({"path": "extra.csv"}, self.base)
+        self.assertEqual(caught.exception.code, "invalid_table_row")
+
+    def test_frame_id_and_nonfinite_strings_not_coerced_to_float(self):
+        (self.base / "ids.csv").write_text(
+            "frame_id,t_start_s,exposure_s,custom_tag\n00123,0,1,inf\n",
+            encoding="utf-8",
+        )
+        rows, _ = read_frames({"path": "ids.csv"}, self.base)
+        self.assertEqual(rows[0]["frame_id"], "00123")
+        self.assertEqual(rows[0]["original_id"], "00123")
+        self.assertEqual(rows[0]["custom_tag"], "inf")
+
+    @unittest.skipIf(openpyxl is None, "openpyxl unavailable")
+    def test_xlsx_empty_and_mixed_type_duplicate_headers_raise_invalid_table_header(self):
+        empty_book = openpyxl.Workbook()
+        empty_path = self.base / "empty.xlsx"
+        empty_book.save(empty_path)
+        empty_book.close()
+        with self.assertRaises(InputError) as caught:
+            read_frames({"path": "empty.xlsx"}, self.base)
+        self.assertEqual(caught.exception.code, "invalid_table_header")
+
+        dup_book = openpyxl.Workbook()
+        dup_book.active.append([1, "1", "t_start_s"])
+        dup_book.active.append([10, 20, 0])
+        dup_path = self.base / "dup.xlsx"
+        dup_book.save(dup_path)
+        dup_book.close()
+        with self.assertRaises(InputError) as caught:
+            read_frames({"path": "dup.xlsx"}, self.base)
+        self.assertEqual(caught.exception.code, "invalid_table_header")
+        self.assertEqual(caught.exception.details["duplicate_columns"], ["1"])
+
 
 if __name__ == "__main__":
     unittest.main()

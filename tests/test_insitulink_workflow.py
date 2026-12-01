@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from insitulink.errors import InputError
 from insitulink.demo import create_demo
-from insitulink.workflow import inspect, resume, run
+from insitulink.workflow import _table, inspect, resume, run
+from insitulink.workflow_delivery import prepare_delivery
 
 
 class PipelineTest(unittest.TestCase):
@@ -407,6 +408,37 @@ class PipelineTest(unittest.TestCase):
         confirmed = resume(output)
         self.assertEqual(confirmed["status"], "completed", confirmed["issues"])
         self.assertTrue(self.load(output / "handoff.json")["ready_for_integration"])
+
+    def test_table_records_sample_channel_error_code_instead_of_missing_time(self):
+        import numpy as np
+        frames = [{"frame_uid": "f0", "selected": True, "identity_status": "metadata_only",
+                   "t_start_s": 1e308, "t_end_s": 1e308, "t_mid_s": 1e308, "time_origin_s": "0"}]
+        sources = [{"id": "load", "time_origin_s": "0", "t_s": np.array([0.0, 1.0]),
+                    "t_rel_s": np.array([0.0, 1.0]),
+                    "channels": {"force": {"values": np.array([0.0, 1.0]), "unit": "N",
+                                           "kind": "continuous", "required": True}}}]
+        decisions = {"load": {"status": "resolved", "dt_s": 1e308, "local_dt_s": 1e308}}
+        issues = []
+        table = _table(frames, sources, decisions, issues, "tensile")
+        self.assertEqual(table[0]["load.force.flags"], ["invalid_exposure"])
+        self.assertEqual(issues[0]["code"], "invalid_exposure")
+
+    def test_prepare_delivery_empty_selection_and_unverified_non_hdf_frame(self):
+        empty_state = {"status": "completed", "output": str(self.root), "issues": [], "identity_validation": {}}
+        prepare_delivery(empty_state, [{"frame_uid": "f0", "selected": False, "valid_analysis": False}])
+        self.assertFalse(empty_state["ready_for_integration"])
+        self.assertFalse(empty_state["raw_identity_verified"])
+
+        image = self.root / "frame_0001.cbf"
+        image.write_bytes(b"cbf-header")
+        unverified_state = {"status": "completed", "output": str(self.root), "issues": [], "identity_validation": {}}
+        prepare_delivery(unverified_state, [{
+            "frame_uid": "f0", "selected": True, "valid_analysis": True,
+            "source_file": str(image), "identity_status": "unverified",
+        }])
+        self.assertTrue(unverified_state["ready_for_integration"])
+        self.assertFalse(unverified_state["raw_identity_verified"])
+        self.assertEqual(unverified_state["raw_source_issues"], [])
 
 
 if __name__ == "__main__":

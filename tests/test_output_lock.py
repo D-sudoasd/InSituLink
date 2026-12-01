@@ -88,3 +88,18 @@ class OutputLockTests(unittest.TestCase):
             other = subprocess.run([sys.executable, "-c", script, str(self.root)], timeout=20)
             self.assertEqual(other.returncode, 2)
         self.assertFalse(self.marker.exists())
+
+    def test_output_lock_creates_missing_parents_and_ignores_missing_marker_on_exit(self):
+        nested = self.root / "missing" / "nested" / "results"
+        with output_lock(nested):
+            marker = nested / ".insitulink.lock"
+            self.assertTrue(marker.is_dir())
+            marker.rmdir()
+        self.assertTrue((nested / ".insitulink" / "writer.lock").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows-specific PID liveness check")
+    def test_windows_alive_handles_large_unsigned_pid_without_overflow(self):
+        from insitulink.storage import _alive
+
+        self.assertTrue(_alive(os.getpid()))
+        self.assertFalse(_alive(3_000_000_000))

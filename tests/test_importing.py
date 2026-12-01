@@ -286,6 +286,28 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(help_result.returncode, 0)
         self.assertIn("--profile", help_result.stdout)
 
+    def test_hdf_suffix_is_recognized_as_hdf5_frames(self):
+        import h5py
+        frames = self.root / "frames.hdf"
+        with h5py.File(frames, "w") as handle:
+            handle.create_dataset("/entry/data/data", shape=(2, 2, 2), dtype="u2")
+            times = handle.create_dataset("/entry/instrument/detector/start_time", data=[0., 1.])
+            times.attrs["units"] = "s"
+            exposure = handle.create_dataset("/entry/instrument/detector/count_time", data=[.5])
+            exposure.attrs["units"] = "s"
+        result = prepare(frames, {"load": self.source}, self.root / "hdf-draft", profile_path=self.profile())
+        self.assertEqual(result["status"], "completed", result["issues"])
+        request = self.read(result["artifacts"]["request"])
+        self.assertEqual(request["frames"]["type"], "hdf5")
+
+    def test_nonstring_profile_source_root_raises_input_error(self):
+        for bad_root in (123, "", "   "):
+            with self.subTest(bad_root=bad_root):
+                profile = self.profile(frames={"source_root": bad_root})
+                with self.assertRaises(InputError) as raised:
+                    prepare(self.frames, {"load": self.source}, self.root / f"bad-{type(bad_root).__name__}", profile_path=profile)
+                self.assertEqual(raised.exception.code, "invalid_import_profile")
+
 
 if __name__ == "__main__":
     unittest.main()

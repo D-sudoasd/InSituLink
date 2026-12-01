@@ -82,6 +82,9 @@ class ExposureTests(unittest.TestCase):
         self.assertFalse(rows[1]["valid"])
         self.assertFalse(rows[2]["valid"])
         self.assertEqual(rows[2]["mid"], 5)
+        midpoint_nan = sample_channel([0, 2], [1.0, np.nan], [1.0], [1.0])[0]
+        self.assertFalse(midpoint_nan["valid"])
+        self.assertEqual(midpoint_nan["flags"], ["nonfinite"])
 
     def test_explicit_gap_limit_and_queries_preserve_input_order(self):
         rows = sample_channel([0, 1, 3], [0, 1, 3], [1, 0], [3, 1], max_gap_s=1.5)
@@ -413,6 +416,9 @@ class OnsetBaselineTests(unittest.TestCase):
     def test_two_declared_baseline_samples_must_be_static(self):
         self.assertEqual(self.onset([0, 1, 10, 10, 10], baseline=2), (None, "baseline_missing"))
 
+    def test_onset_with_invalid_predecessor_reports_event_crosses_gap(self):
+        self.assertEqual(self.onset([0, 0, np.nan, 10, 10], baseline=2, min_run=2), (None, "event_crosses_gap"))
+
 
 class PhaseTests(unittest.TestCase):
     def test_thermal_cycles_stay_chronological(self):
@@ -472,6 +478,20 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(label_phases([0, 1, 2, 3, 4], [0, 0, 2, 2, 0],
                                      [0.5, 1.5, 2, 2.5, 3.5, 4], kind="step"),
                          ["baseline", "baseline", "increasing", "hold", "hold", "decreasing"])
+
+    def test_plateaus_after_nan_or_gap_are_not_mislabeled_baseline(self):
+        self.assertEqual(
+            label_phases([0, 1, 2, 3, 4], [10, 10, np.nan, 30, 30], [0.5, 1.5, 2.5, 3.5]),
+            ["baseline", "unknown", "unknown", "hold"],
+        )
+        self.assertEqual(
+            label_phases([0, 1, 10, 11], [10, 10, 30, 30], [0.5, 5.0, 10.5], max_gap_s=2),
+            ["baseline", "unknown", "hold"],
+        )
+        self.assertEqual(
+            label_phases([0, 1, 2, 3, 4], [10, 10, np.nan, 30, 30], [0.5, 2.0, 3.5], kind="step"),
+            ["baseline", "unknown", "hold"],
+        )
 
 
 if __name__ == "__main__":

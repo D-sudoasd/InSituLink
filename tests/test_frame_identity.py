@@ -97,6 +97,28 @@ class RecordIdentityTests(IdentityFixture):
         self.assertFalse(summary["issues"])
         self.assertNotEqual(rows[0]["frame_uid"], rows[1]["frame_uid"])
 
+    def test_whitespace_source_file_stays_metadata_only_scope(self):
+        rows = [{"source_file": "   ", "frame_index": 0, "original_id": "row-0"}]
+        summary = identify_frames(rows, context=self.context())
+        self.assertEqual(summary["n_metadata_only"], 1)
+        self.assertEqual(rows[0]["identity_status"], "metadata_only")
+        self.assertEqual(rows[0]["identity_scope"], "declared_acquisition_record")
+        self.assertEqual(rows[0]["identity_basis"], "original_id")
+
+    def test_hardlink_image_aliases_are_detected_as_duplicate_frames(self):
+        primary = self.root / "primary.cbf"
+        primary.write_bytes(b"cbf-header")
+        alias = self.root / "alias.cbf"
+        try:
+            os.link(primary, alias)
+        except OSError as exc:
+            self.skipTest(f"Hardlinks unsupported on test filesystem: {exc}")
+        rows = [{"source_file": str(primary), "frame_index": 0},
+                {"source_file": str(alias), "frame_index": 0}]
+        summary = identify_frames(rows)
+        self.assertEqual(summary["n_invalid"], 2)
+        self.assertTrue(any(issue["code"] == "duplicate_frame" for issue in summary["issues"]))
+
 
 @unittest.skipUnless(importlib.util.find_spec("h5py"), "optional h5py unavailable")
 class HdfFrameIdentityTests(IdentityFixture):
@@ -257,6 +279,19 @@ class HdfFrameIdentityTests(IdentityFixture):
         self.assertEqual(rows[0]["identity_status"], "unverified")
         self.assertEqual(len(rows[0]["physical_source"]["candidates"]), 2)
         self.assertFalse(summary["physical_identity_complete"])
+
+    def test_hardlink_hdf5_aliases_are_detected_as_duplicate_frames(self):
+        primary = self.stack("primary.h5")
+        alias = self.root / "hardlink.h5"
+        try:
+            os.link(primary, alias)
+        except OSError as exc:
+            self.skipTest(f"Hardlinks unsupported on test filesystem: {exc}")
+        rows = [self.row(primary, 0), self.row(alias, 0)]
+        summary = self.check_without_pixels(rows)
+        self.assertEqual(summary["n_invalid"], 2)
+        self.assertEqual({issue["code"] for issue in summary["issues"]}, {"duplicate_frame"})
+        self.assertEqual(summary["issues"][0]["conflicting_rows"], [0, 1])
 
 
 if __name__ == "__main__":
