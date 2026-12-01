@@ -33,7 +33,6 @@ python sxrd_stress_strain_mapper_gui.py
 from __future__ import annotations
 
 import os
-import sys
 import traceback
 from pathlib import Path
 from typing import Callable, Optional, Tuple
@@ -2532,7 +2531,7 @@ class StressStrainMapperApp:
 
 def main():
     root = tk.Tk()
-    app = StressStrainMapperApp(root)
+    StressStrainMapperApp(root)
     root.mainloop()
 
 

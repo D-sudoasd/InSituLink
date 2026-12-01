@@ -8,3 +8,6 @@ output/
 build/
 dist/
 *.egg-info/
+.venv/
+.coverage
+htmlcov/
