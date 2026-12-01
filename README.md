@@ -66,7 +66,7 @@ Agent 使用方式见 [AGENTS.md](AGENTS.md)。确定性计算在本地完成，
 python run_cli.py handoff --handoff ALIGN/handoff.json --profile profile.json --output RESULTS
 ```
 
-这里的 `profile.json` 是 DIDASFlow 积分配置，包含 `scan_template`、`diffraction_exp` 等输入，与 InSituLink `prepare` 生成的导入配置不同。当前入口使用内置 Full 一维 Q 工作流，支持二维或三维 HDF5 数据集中的完整二维帧；显式请求其他积分产品或自定义工作流会被拒绝。配置、迁移和恢复方法见 [DIDASFlow 交接使用说明](https://github.com/D-sudoasd/DIDASFlow/blob/main/didasflow/docs/insitulink-handoff.md)。
+这里的 `profile.json` 是 DIDASFlow 积分配置，包含 `scan_template`、`diffraction_exp` 等输入，与 InSituLink `prepare` 生成的导入配置不同。当前入口使用内置 Full 一维 Q 工作流，支持二维或三维 HDF5 数据集中的完整二维帧；显式请求其他积分产品或自定义工作流会被拒绝。配置、迁移和恢复方法见 [DIDASFlow 交接使用说明](https://github.com/D-sudoasd/DIDASFlow/blob/main/didasflow/docs/guides/insitulink-handoff.md)。
 
 `completed` 表示对齐完成；`ready_for_integration` 也不能替代 DIDASFlow 对原始文件、数据集、物理帧索引、来源哈希和标定的检查。交付时保留完整对齐输出、原始请求、帧时间表、外部日志和同步依据。消费者按原采集顺序处理明确选择的帧，保留全部原始记录；选中帧的参数无效或缺失时，仍保留其值、空值、标志和来源，不将它们补零或自动删除该帧。
 

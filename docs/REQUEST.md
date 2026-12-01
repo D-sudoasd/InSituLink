@@ -224,8 +224,8 @@ python run_cli.py handoff --handoff ALIGN/handoff.json --profile profile.json --
 
 消费者先检查完成与就绪状态、正式设备时钟关系、交付文件哈希及其相互对应关系，再独立验证原始文件内容、HDF5 数据集、实际物理帧和标定输入。未确认的候选或 `null` 偏移不能变成正式零偏移。保留 `selected_frame_uids` 的采集顺序，不将 `analysis_frame_uids` 当作可以删除其他选中帧的依据。原始全部逐帧记录进入参数快照；已选择但参数覆盖不足的帧仍可按原始像素逐帧积分，其参数无效标志和缺失值同时保留。
 
-对支持的 HDF5 帧，消费者通过明确的 VDS 映射连接声明的文件、数据集和文件内索引，再调用 DIDASFlow 正式积分入口。VDS 不复制像素，不组合帧。完成后，`integration_bindings.json` 将原 `frame_uid`、采集顺序、文件/数据集/物理索引对应到实际谱文件；`frame_parameters.json` 保留原始参数、曝光区间、有效性和来源。不能将适配数据集中的连续执行序号当作原始文件内索引。
+对支持的 HDF5 帧，消费者通过明确的 VDS 映射连接声明的文件、数据集和文件内索引，再调用 DIDASFlow 正式积分入口。VDS 不复制像素，不组合帧。需要注意的是，直接 HDF5 帧表中的时间数据集（`start_dataset` 和 `exposure_dataset`）若由 `didasflow handoff` 消费，必须作为常规标量或一维向量数据集直接存放在声明的 HDF5 文件内部，不得使用 VDS、外部链接（ExternalLink）或外部原始存储（external raw storage）。完成后，`integration_bindings.json` 将原 `frame_uid`、采集顺序、文件/数据集/物理索引对应到实际谱文件；`frame_parameters.json` 保留原始参数、曝光区间、有效性和来源。不能将适配数据集中的连续执行序号当作原始文件内索引。
 
 交付时保留原始请求、帧时间表、日志及显式同步依据，供消费者复核来源哈希。交接目录可以整体迁移；原始输入位置变化时，通过 `--path-map map.json` 提供明确路径映射，不按文件名搜索替代。输入相同的重复执行使用既有恢复检查；来源、路径、标定或实现变化时，使用新输出目录或 `--existing-output versioned`，以保留此前结果。`--dry-run` 仅预检，并将结果与已有完成记录分开保存。
 
-`consumer_integration: "file_contract_only"` 表示 InSituLink 只发布文件、不启动 DIDASFlow；它不再表示缺少消费者。完整配置示例、支持边界和跨项目回归说明见 [DIDASFlow 交接文档](https://github.com/D-sudoasd/DIDASFlow/blob/main/didasflow/docs/insitulink-handoff.md)。
+`consumer_integration: "file_contract_only"` 表示 InSituLink 只发布文件、不启动 DIDASFlow；它不再表示缺少消费者。完整配置示例、支持边界和跨项目回归说明见 [DIDASFlow 交接文档](https://github.com/D-sudoasd/DIDASFlow/blob/main/didasflow/docs/guides/insitulink-handoff.md)。

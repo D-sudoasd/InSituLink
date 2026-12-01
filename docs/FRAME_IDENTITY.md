@@ -55,4 +55,4 @@ flowchart LR
 
 当前正式积分入口支持二维或三维 HDF5 数据集中的完整二维帧，并使用内置 Full 一维 Q 工作流。消费者按交接包中的选择顺序建立 VDS 引用，每个执行位置只对应一帧，不复制像素、不重排或合并原始帧。其 `integration_bindings.json` 保留“原 `frame_uid` 与物理位置—执行位置—实际谱文件”的对应关系；`frame_parameters.json` 保留全部原始帧记录、参数来源和有效性。选中帧即使参数无效，仍保留该帧及其原始空值、标志，不填零。
 
-文件迁移需用明确的 `--path-map` 更新消费者访问位置，原始声明与 UID 仍保留。原始来源、标定或路径变化后，旧结果不能据同名文件直接复用；使用新输出目录或 `--existing-output versioned`。命令与恢复规则见 [DIDASFlow 交接使用说明](https://github.com/D-sudoasd/DIDASFlow/blob/main/didasflow/docs/insitulink-handoff.md)。
+文件迁移需用明确的 `--path-map` 更新消费者访问位置，原始声明与 UID 仍保留。原始来源、标定或路径变化后，旧结果不能据同名文件直接复用；使用新输出目录或 `--existing-output versioned`。命令与恢复规则见 [DIDASFlow 交接使用说明](https://github.com/D-sudoasd/DIDASFlow/blob/main/didasflow/docs/guides/insitulink-handoff.md)。

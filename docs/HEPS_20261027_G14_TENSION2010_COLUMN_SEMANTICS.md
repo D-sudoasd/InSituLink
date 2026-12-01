@@ -14,7 +14,7 @@
 H:\1_Large_Scientific_Facilities_Source_Data\20261027_HEPS_ID07_GEN-26-01118_insitu_tensile_SXRD
 ```
 
-下列数据路径均相对该根目录；本说明的项目副本在 `E:\Vibe_coding\StrainLink\docs\`。
+下列数据路径均相对该根目录；本说明的项目副本在 `docs/`。
 
 | 项目 | 记录 |
 | --- | --- |
