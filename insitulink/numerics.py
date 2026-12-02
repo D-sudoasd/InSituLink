@@ -102,7 +102,7 @@ def _point_support(t, y, q, kind, gap):
 
 def _point(t, y, q, kind, gap):
     indices, weights, _, _ = _point_support(t, y, q, kind, gap)
-    return float(sum(y[i] * w for i, w in zip(indices, weights))) if indices else None
+    return float(sum(y[i] * w for i, w in zip(indices, weights, strict=True))) if indices else None
 
 
 def _append_interval_range(ranges, index):
@@ -137,10 +137,10 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
     if (len(shifted_starts) >= 16 and len(t) >= 64) or device is not None:
         gpu_stats = batched_exposure_stats(t, y, shifted_starts, shifted_ends, kind, gap, device=device)
     rows = []
-    for exp_idx, (a, b) in enumerate(zip(shifted_starts, shifted_ends)):
+    for exp_idx, (a, b) in enumerate(zip(shifted_starts, shifted_ends, strict=True)):
         query = float(a + (b - a) / 2)
         indices, weights, bracket, point_status = _point_support(t, y, query, kind, gap)
-        mid = float(sum(y[i] * w for i, w in zip(indices, weights))) if indices else None
+        mid = float(sum(y[i] * w for i, w in zip(indices, weights, strict=True))) if indices else None
         exposure = dict(start_s=float(a), end_s=float(b), overlapping_row_range=None,
                         supported_interval_row_ranges=[], supported_duration_s=0.,
                         statistics_definition="time_weighted_over_exposure")
@@ -154,7 +154,7 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
             row_index_definition="zero_based_source_data_row; interval ranges include both left-end row indices",
             midpoint=dict(query_s=query, status=point_status, bracket_row_indices=bracket,
                           support=[dict(row_index=i, time_s=float(t[i]), value=float(y[i]), weight=w)
-                                   for i, w in zip(indices, weights)]), exposure=exposure)
+                                   for i, w in zip(indices, weights, strict=True)]), exposure=exposure)
         flags = []
         if a < t[0]:
             flags.append("before_record")
@@ -469,7 +469,7 @@ def _event_measurement(t, values, valid, baseline_n, min_run, k_sigma, direction
 
 def _shape_correlation(times, values, t0, t1, dt, load_t, load_y, kind, gap):
     paired_signal, paired_load = [], []
-    for time, value in zip(_array(times, "times"), _array(values, "values")):
+    for time, value in zip(_array(times, "times"), _array(values, "values"), strict=False):
         if time < t0 or time > t1 or not np.isfinite(value):
             continue
         load = _point(load_t, load_y, float(time) + float(dt), kind, gap)
@@ -581,7 +581,7 @@ def _sector_shape_gate(candidates, uncertainties, sampling_widths, signal_events
         return filtered[0], filtered[1], filtered[2], None, kept
     load_y, kind, gap = _load_sampling(t, channel)
     controls, kept, positives = [], [], []
-    for index, (signal, event) in enumerate(zip(signal_refs, signal_events)):
+    for index, (signal, event) in enumerate(zip(signal_refs, signal_events, strict=True)):
         reason = _control_reason(signal, event, min_level)
         if reason:
             controls.append(dict(id=signal.get("id"), reason=reason))
@@ -706,7 +706,7 @@ def _resolve_scan_span(frames, source, features, evidence, experiment):
     evidence["used_nominal_period_as_clock"] = False
     evidence["clocks_stretched"] = False
     evidence["nominal_period_disagrees"] = bool(abs(nominal_period_s - wall_step) > 1e-12)
-    for frame, wall_time in zip(frames, t_mid_wall):
+    for frame, wall_time in zip(frames, t_mid_wall, strict=True):
         raw_measured = frame.get("t_mid_s")
         if isinstance(raw_measured, (bool, np.bool_)):
             measured = float("nan")
@@ -1091,7 +1091,7 @@ def exposure_phases(t, values, starts, ends, offset_s=0.0, experiment="generic",
     if not np.isfinite(shifted_starts).all() or not np.isfinite(shifted_ends).all():
         raise InputError("Shifted exposure bounds must be finite", "invalid_exposure")
     result = []
-    for a, b in zip(shifted_starts, shifted_ends):
+    for a, b in zip(shifted_starts, shifted_ends, strict=True):
         midpoint = _phase_labels(context, [a + (b - a) / 2])[0]
         queries = []
         if a == b:

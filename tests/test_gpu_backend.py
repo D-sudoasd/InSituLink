@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import os
 from pathlib import Path
@@ -14,9 +15,12 @@ import numpy as np
 
 from insitulink import cli
 from insitulink.gpu_backend import (
+    batched_elastic_xcorr_dt,
+    batched_exposure_stats,
     batched_shape_xcorr,
     device_context,
     estimate_vram_batch_size,
+    fit_peaks_batch_gpu,
     get_gpu_backend,
     get_pyfai_method,
     resolve_device_preference,
@@ -138,7 +142,7 @@ class NumericalEquivalenceTests(unittest.TestCase):
             for backend in ("cupy", "opencl", "auto"):
                 rows_dev = sample_channel(t, y, starts, ends, offset_s=0.15, kind=kind, max_gap_s=0.1, device=backend)
                 self.assertEqual(len(rows_cpu), len(rows_dev))
-                for rc, rd in zip(rows_cpu, rows_dev):
+                for rc, rd in zip(rows_cpu, rows_dev, strict=True):
                     self.assertEqual(rc["valid"], rd["valid"])
                     self.assertEqual(rc["flags"], rd["flags"])
                     self.assertEqual(rc["provenance"], rd["provenance"])
@@ -237,6 +241,163 @@ class NumericalEquivalenceTests(unittest.TestCase):
                 rtol=1e-4,
                 atol=1e-5,
             )
+
+
+class AdversarialEdgeCaseAndConcurrencyTests(unittest.TestCase):
+    def test_empty_single_and_all_nan_inputs_across_backends(self):
+        for backend in ("cpu", "cupy", "opencl", "auto"):
+            # Empty shifts -> empty float64 output
+            empty_s = batched_shape_xcorr([], [], 0.0, 10.0, [], [], [], "continuous", 1.0, device=backend)
+            self.assertEqual(empty_s.shape, (0,))
+            self.assertEqual(empty_s.dtype, np.float64)
+
+            # Single-element and all-NaN arrays -> all NaN, no OpenCL crash
+            one_s = batched_shape_xcorr([1.0], [2.0], 0.0, 5.0, [0.0], [1.0], [2.0], "continuous", 1.0, device=backend)
+            self.assertEqual(one_s.shape, (1,))
+            self.assertTrue(np.isnan(one_s[0]))
+
+            t_f = np.linspace(0.0, 20.0, 25)
+            nan_y = np.full(25, np.nan, dtype=np.float64)
+            nan_sh = np.array([0.0, np.nan, 1.0], dtype=np.float64)
+            res_nan = batched_shape_xcorr(t_f, np.sin(t_f), 0.0, 20.0, nan_sh, t_f, nan_y, "continuous", 2.0, device=backend)
+            self.assertTrue(np.all(np.isnan(res_nan)))
+
+            # Elastic xcorr empty/single/all-NaN
+            sc_e, nu_e = batched_elastic_xcorr_dt([], [], [], [], [], device=backend)
+            self.assertEqual(sc_e.shape, (0,))
+            self.assertEqual(nu_e.shape, (0,))
+            sc_1, nu_1 = batched_elastic_xcorr_dt([1.0], [], [1.0], [2.0], [0.0], device=backend)
+            np.testing.assert_array_equal(sc_1, [0.0])
+            np.testing.assert_array_equal(nu_1, [0])
+            sc_n, nu_n = batched_elastic_xcorr_dt(t_f, np.diff(np.sin(t_f)), t_f, nan_y, [0.0, 1.0], device=backend)
+            np.testing.assert_array_equal(sc_n, [0.0, 0.0])
+            np.testing.assert_array_equal(nu_n, [0, 0])
+
+            # Exposure stats empty / single sample / all-NaN
+            self.assertIsNone(batched_exposure_stats([], [], [], [], "continuous", 1.0, device=backend))
+            self.assertIsNone(batched_exposure_stats([0.0], [1.0], [0.0], [1.0], "continuous", 1.0, device=backend))
+            st_nan = batched_exposure_stats(t_f, nan_y, [1.0, 2.0], [3.0, 4.0], "continuous", 2.0, device=backend)
+            if st_nan is not None:
+                np.testing.assert_array_equal(st_nan["has_extrema"], [0, 0])
+                self.assertTrue(np.all(np.isnan(st_nan["min"])))
+
+    def test_non_contiguous_readonly_integer_and_list_inputs(self):
+        load_t = np.arange(0, 200, dtype=np.int32)
+        load_y = (load_t * 3 + 5).astype(np.uint16)
+        feat_t_base = np.linspace(100.0, 10.0, 91)  # descending so [::-1] is ascending with negative stride
+        feat_t_view = feat_t_base[::-2]
+        feat_y_view = (np.sin(feat_t_view * 0.2) + feat_t_view * 0.05).copy()
+        feat_t_ro = feat_t_view.copy()
+        feat_t_ro.flags.writeable = False
+        feat_y_ro = feat_y_view.copy()
+        feat_y_ro.flags.writeable = False
+        shifts_view = np.linspace(10.0, -10.0, 41)[::-1]
+
+        ref = batched_shape_xcorr(
+            feat_t_ro, feat_y_ro, 10.0, 100.0, shifts_view, load_t.tolist(), load_y.tolist(), "continuous", 2.0, device="cpu"
+        )
+        for backend in ("cupy", "opencl", "auto"):
+            got = batched_shape_xcorr(
+                feat_t_ro, feat_y_ro, 10.0, 100.0, shifts_view, load_t, load_y, "continuous", 2.0, device=backend
+            )
+            np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+        # Read-only / non-contiguous exposure stats
+        starts_ro = np.array([5.0, 10.0, 15.0, 20.0])[::2]
+        ends_ro = np.array([7.0, 12.0, 17.0, 22.0])[::2]
+        starts_ro.flags.writeable = False
+        ends_ro.flags.writeable = False
+        rows_cpu = sample_channel(load_t, load_y, starts_ro, ends_ro, device="cpu")
+        rows_gpu = sample_channel(load_t, load_y, starts_ro, ends_ro, device="auto")
+        for rc, rg in zip(rows_cpu, rows_gpu, strict=True):
+            self.assertAlmostEqual(rc["mean"], rg["mean"], places=12)
+
+    def test_validation_errors_not_swallowed_by_gpu_fallback(self):
+        t = np.linspace(0.0, 10.0, 20)
+        y = np.sin(t)
+        for backend in ("cpu", "cupy", "opencl", "auto"):
+            with self.assertRaises(ValueError):
+                batched_shape_xcorr(t, y[:-1], 0.0, 10.0, [0.0], t, y, "continuous", 1.0, device=backend)
+            with self.assertRaises(ValueError):
+                batched_shape_xcorr(t, y, 0.0, 10.0, [0.0], t, y[:-1], "continuous", 1.0, device=backend)
+            with self.assertRaises(ValueError):
+                batched_shape_xcorr(t, y, 0.0, 10.0, [0.0], t, y, "invalid_kind", 1.0, device=backend)
+            with self.assertRaises(ValueError):
+                batched_shape_xcorr(t, y, 0.0, 10.0, [0.0], t, y, "continuous", -1.0, device=backend)
+            with self.assertRaises(ValueError):
+                batched_shape_xcorr(t.reshape(4, 5), y.reshape(4, 5), 0.0, 10.0, [0.0], t, y, "continuous", 1.0, device=backend)
+            with self.assertRaises(ValueError):
+                batched_elastic_xcorr_dt(t, y, t, y, [0.0], device=backend)  # de must have len(t)-1
+            with self.assertRaises(ValueError):
+                batched_elastic_xcorr_dt(t, np.diff(y), t, y[:-1], [0.0], device=backend)
+            with self.assertRaises(ValueError):
+                batched_exposure_stats(t, y[:-1], [1.0], [2.0], "continuous", 1.0, device=backend)
+            with self.assertRaises(ValueError):
+                batched_exposure_stats(t, y, [1.0, 2.0], [2.0], "continuous", 1.0, device=backend)
+            with self.assertRaises(ValueError):
+                batched_exposure_stats(t, y, [1.0], [2.0], "bogus", 1.0, device=backend)
+            with self.assertRaises(ValueError):
+                fit_peaks_batch_gpu([], {"lower": 2.0, "upper": 1.0}, device=backend)
+            with self.assertRaises(ValueError):
+                fit_peaks_batch_gpu([], {"lower": 1.0, "upper": 2.0}, snr_min=-1.0, device=backend)
+
+    def test_opencl_rejects_cpu_only_platform_when_gpu_query_fails(self):
+        cpu_only_dev = SimpleNamespace(
+            name="AMD Ryzen 9 9950X3D CPU",
+            vendor_id=0x1022,
+            max_compute_units=32,
+            global_mem_size=64 * 1024**3,
+            host_unified_memory=True,
+            double_fp_config=63,
+            extensions="cl_khr_fp64",
+        )
+
+        class _CPUOnlyPlatform:
+            name = "CPU OpenCL"
+
+            def get_devices(self, device_type=None):
+                if device_type is not None:
+                    raise RuntimeError("DEVICE_NOT_FOUND")
+                return [cpu_only_dev]
+
+        fake_cl = SimpleNamespace(
+            get_platforms=lambda: [_CPUOnlyPlatform()],
+            device_type=SimpleNamespace(GPU=4),
+        )
+        with patch.dict("sys.modules", {"pyopencl": fake_cl}):
+            self.assertIsNone(select_opencl_device(require_fp64=True))
+
+    def test_concurrent_multithreaded_gpu_execution_thread_safe(self):
+        rng = np.random.default_rng(31415)
+        load_t = np.linspace(0.0, 120.0, 1201)
+        load_y = np.where(load_t < 20.0, 0.0, 10.0 * (load_t - 20.0)) + rng.normal(0.0, 0.05, load_t.size)
+        feat_t = np.linspace(5.0, 90.0, 86)
+        feat_y = np.interp(feat_t + 3.0, load_t, load_y) * 1e-4
+        shifts = np.linspace(-8.0, 12.0, 101)
+        starts = np.linspace(5.0, 100.0, 40)
+        ends = starts + 0.5
+        de = np.diff(feat_y)
+
+        ref_xcorr = batched_shape_xcorr(feat_t, feat_y, 10.0, 75.0, shifts, load_t, load_y, "continuous", 0.5, device="cpu")
+        ref_el_s, ref_el_n = batched_elastic_xcorr_dt(feat_t, de, load_t, load_y, shifts, min_points=8, device="cpu")
+        ref_rows = sample_channel(load_t, load_y, starts, ends, device="cpu")
+        ref_means = np.array([r["mean"] for r in ref_rows], dtype=np.float64)
+
+        for backend in ("opencl", "cupy", "auto"):
+            def _worker(idx: int, b: str = backend):
+                s = batched_shape_xcorr(feat_t, feat_y, 10.0, 75.0, shifts, load_t, load_y, "continuous", 0.5, device=b)
+                el_s, el_n = batched_elastic_xcorr_dt(feat_t, de, load_t, load_y, shifts, min_points=8, device=b)
+                rows = sample_channel(load_t, load_y, starts, ends, device=b)
+                means = np.array([r["mean"] for r in rows], dtype=np.float64)
+                return idx, s, el_s, el_n, means
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outputs = list(pool.map(_worker, range(16)))
+            for _idx, s, el_s, el_n, means in outputs:
+                np.testing.assert_allclose(s, ref_xcorr, rtol=1e-12, atol=1e-12, equal_nan=True)
+                np.testing.assert_allclose(el_s, ref_el_s, rtol=1e-12, atol=1e-12)
+                np.testing.assert_array_equal(el_n, ref_el_n)
+                np.testing.assert_allclose(means, ref_means, rtol=1e-12, atol=1e-12)
 
 
 if __name__ == "__main__":

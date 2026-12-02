@@ -140,7 +140,7 @@ def align_scan(frame_record: dict, tensile_record: dict, profile: str) -> dict[s
     t_mech = clock["t_mid_s"] + dt
     sampled = {}
     before = after = None
-    for key, column in (("force", "force"), ("stress", "stress"), ("strain", "strain")):
+    for key in ("force", "stress", "strain"):
         values, before, after = blank_outside(tensile["t_s"], tensile[key], t_mech)
         sampled[key] = values
     assert before is not None and after is not None
