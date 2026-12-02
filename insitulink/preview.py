@@ -6,10 +6,12 @@ Image readers and integration dependencies are imported only for image input.
 from __future__ import annotations
 
 import bz2
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 from io import BytesIO
 from pathlib import Path
 import os
+import warnings
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
@@ -17,6 +19,7 @@ from scipy.optimize import least_squares
 from scipy.signal import find_peaks, peak_widths
 
 from .errors import InputError
+from .gpu_backend import auto_cpu_workers, fit_peaks_batch_gpu, get_pyfai_method
 from .inputs import canonical_source_file, resolve_input_path
 
 
@@ -217,7 +220,7 @@ def _spectra(config, frames, base_dir, source_bytes=None):
     return spectra, dependencies, {}
 
 
-def _images(config, frames, base_dir, output_dir):
+def _images(config, frames, base_dir, output_dir, *, device=None):
     for key in ("mask", "correct_solid_angle", "polarization_factor"):
         if key not in config:
             raise InputError(f"Image preview requires explicit {key}", "preview_missing_correction", field=key)
@@ -269,7 +272,12 @@ def _images(config, frames, base_dir, output_dir):
         raise InputError("Cannot verify all detector storage dependencies", "preview_unverified_image_sources", issues=storage["issues"])
     dependencies.extend({"path": path, "role": "detector_image"} for path in storage["paths"])
     output_dir.mkdir(parents=True, exist_ok=True)
-    for number, frame in enumerate(frames):
+    eff_device = config.get("device") if device is None else device
+    preferred_method = get_pyfai_method(eff_device)
+    fallback_method = ("no", "histogram", "cython")
+    active_method = preferred_method
+
+    def _read_single_frame(frame):
         source = _path(frame.get("source_file"), base_dir, "detector_image")
         index = frame["frame_index"]
         if frame.get("dataset"):
@@ -288,29 +296,58 @@ def _images(config, frames, base_dir, output_dir):
                 raise InputError(f"Cannot read detector frame: {exc}", "preview_invalid_image", frame=_identity(frame)) from exc
         if data.ndim != 2 or min(data.shape) < 2:
             raise InputError("Requested detector frame must be a 2D image", "preview_invalid_image", frame=_identity(frame))
-        mask = ~np.isfinite(data)
-        for addition in (integrator.detector.mask, user_mask):
-            if addition is not None:
-                if addition.shape != data.shape:
-                    raise InputError("Mask shape differs from detector frame", "preview_mask_shape")
-                mask |= addition != 0
-        kwargs = {"unit": "q_A^-1", "mask": mask, "correctSolidAngle": config["correct_solid_angle"],
-                  "polarization_factor": polarization, "method": ("no", "histogram", "cython")}
-        if sector is not None:
-            kwargs["azimuth_range"] = tuple(sector)
-        try:
-            integrated = integrator.integrate1d(np.where(mask, 0, data), npt, **kwargs)
-        except Exception as exc:
-            raise InputError(f"Cannot integrate detector frame: {exc}", "preview_integration_failed", frame=_identity(frame)) from exc
-        q = np.asarray(integrated.radial)
-        intensity = np.asarray(integrated.intensity, dtype=float).copy()
-        intensity[np.asarray(integrated.count) == 0] = np.nan
-        axis = config.get("axis", "q_A^-1")
-        x = q if axis == "q_A^-1" else np.divide(2*np.pi, q) if axis == "d_A" else np.rad2deg(2*np.arcsin(q*wavelength/(4*np.pi)))
-        spectra.append((x, intensity))
-        cache = output_dir / f"integrated_{number:06d}.npz"
-        np.savez_compressed(cache, q_A_inv=q, intensity=intensity)
-        cache_paths.append(str(cache))
+        return data
+
+    # Overlap multi-threaded file decompression for multi-file image series while preserving exact frame error order.
+    can_prefetch = len(frames) >= 4 and all(not f.get("dataset") for f in frames)
+    workers = auto_cpu_workers() if can_prefetch else 1
+    chunk_len = max(4, workers * 2)
+
+    for chunk_start in range(0, len(frames), chunk_len):
+        batch_frames = frames[chunk_start:chunk_start + chunk_len]
+        if can_prefetch and len(batch_frames) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(batch_frames))) as pool:
+                futures = [pool.submit(_read_single_frame, f) for f in batch_frames]
+                loaded_frames = [fut.result() for fut in futures]
+        else:
+            loaded_frames = [_read_single_frame(f) for f in batch_frames]
+
+        for offset_idx, (frame, data) in enumerate(zip(batch_frames, loaded_frames)):
+            number = chunk_start + offset_idx
+            mask = ~np.isfinite(data)
+            for addition in (integrator.detector.mask, user_mask):
+                if addition is not None:
+                    if addition.shape != data.shape:
+                        raise InputError("Mask shape differs from detector frame", "preview_mask_shape")
+                    mask |= addition != 0
+            clean_data = np.where(mask, 0, data)
+            kwargs = {"unit": "q_A^-1", "mask": mask, "correctSolidAngle": config["correct_solid_angle"],
+                      "polarization_factor": polarization, "method": active_method}
+            if sector is not None:
+                kwargs["azimuth_range"] = tuple(sector)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    integrated = integrator.integrate1d(clean_data, npt, **kwargs)
+            except Exception as exc:
+                if active_method != fallback_method:
+                    active_method = fallback_method
+                    kwargs["method"] = fallback_method
+                    try:
+                        integrated = integrator.integrate1d(clean_data, npt, **kwargs)
+                    except Exception as cpu_exc:
+                        raise InputError(f"Cannot integrate detector frame: {cpu_exc}", "preview_integration_failed", frame=_identity(frame)) from cpu_exc
+                else:
+                    raise InputError(f"Cannot integrate detector frame: {exc}", "preview_integration_failed", frame=_identity(frame)) from exc
+            q = np.asarray(integrated.radial)
+            intensity = np.asarray(integrated.intensity, dtype=float).copy()
+            intensity[np.asarray(integrated.count) == 0] = np.nan
+            axis = config.get("axis", "q_A^-1")
+            x = q if axis == "q_A^-1" else np.divide(2*np.pi, q) if axis == "d_A" else np.rad2deg(2*np.arcsin(q*wavelength/(4*np.pi)))
+            spectra.append((x, intensity))
+            cache = output_dir / f"integrated_{number:06d}.npz"
+            np.savez_compressed(cache, q_A_inv=q, intensity=intensity)
+            cache_paths.append(str(cache))
     return spectra, dependencies, {"wavelength_A": wavelength, "integration_axis": "q_A^-1",
                                    "azimuth_range": sector, "integrated_files": cache_paths,
                                    "storage_dependencies": storage}
@@ -368,7 +405,7 @@ def _baseline_indices(requested, frames):
 
 
 def extract_features(config: dict, frames: list[dict], base_dir: Path, output_dir: Path,
-                     *, source_bytes: dict[str, bytes] | None = None) -> dict:
+                     *, source_bytes: dict[str, bytes] | None = None, device: str | None = None) -> dict:
     """Extract valid peak positions and baseline-relative lattice-spacing shifts.
 
     For spectra, source_bytes optionally supplies the exact captured contents,
@@ -397,10 +434,11 @@ def extract_features(config: dict, frames: list[dict], base_dir: Path, output_di
     max_peaks = config.get("max_peaks", 3)
     if type(max_peaks) is not int or max_peaks < 1:
         raise InputError("max_peaks must be a positive integer", "preview_invalid_config")
+    eff_device = config.get("device") if device is None and isinstance(config, dict) else device
     if config["type"] == "spectra":
         spectra, dependencies, extra = _spectra(config, frames, base_dir, source_bytes)
     else:
-        spectra, dependencies, extra = _images(config, frames, base_dir, output_dir)
+        spectra, dependencies, extra = _images(config, frames, base_dir, output_dir, device=eff_device)
     wavelength = extra.get("wavelength_A", config.get("wavelength_A"))
     if axis == "two_theta_deg":
         wavelength = _positive(wavelength, "wavelength_A")
@@ -423,8 +461,14 @@ def extract_features(config: dict, frames: list[dict], base_dir: Path, output_di
         overlap = any(other is not window and max(window["lower"], other["lower"]) <= min(window["upper"], other["upper"]) for other in windows)
         peak_rows = []
         previous = None
-        for frame, (x, y) in zip(frames, spectra):
-            fit = _invalid("overlapping_windows") if overlap else fit_peak(x, y, window, snr_min=snr_min)
+        gpu_fits = None if overlap else fit_peaks_batch_gpu(spectra, window, snr_min=snr_min, device=eff_device)
+        for frame_idx, (frame, (x, y)) in enumerate(zip(frames, spectra)):
+            if overlap:
+                fit = _invalid("overlapping_windows")
+            elif gpu_fits is not None and gpu_fits[frame_idx] is not None:
+                fit = dict(gpu_fits[frame_idx])
+            else:
+                fit = fit_peak(x, y, window, snr_min=snr_min)
             if fit["status"] == "valid":
                 if previous is not None and abs(fit["center"]-previous) > .3*(window["upper"]-window["lower"]):
                     fit["status"], fit["reason"] = "invalid", "unstable_tracking"

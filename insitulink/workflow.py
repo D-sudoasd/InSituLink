@@ -330,7 +330,7 @@ def _run_locked(request_path, output, prepared):
                 dependencies, source_bytes = _preview_dependencies(config, frames, base, files)
                 feature_storage = dependencies["storage"] if config.get("type") == "images" else None
                 binding = {"config": config, "frames": frames, "dependencies": dependencies}
-                modules = ["preview.py", "inputs.py", "time_coordinates.py", "workflow_inputs.py"] + (["hdf5_sources.py"] if feature_storage is not None else [])
+                modules = ["preview.py", "gpu_backend.py", "inputs.py", "time_coordinates.py", "workflow_inputs.py"] + (["hdf5_sources.py"] if feature_storage is not None else [])
                 features = stages.run("features", binding, lambda: extract_features(config, calculation_frames, base, output / ".insitulink" / "preview",
                                       **({"source_bytes": source_bytes} if config.get("type") == "spectra" else {})),
                                       modules, cacheable=dependencies["storage"]["complete"])
@@ -349,7 +349,7 @@ def _run_locked(request_path, output, prepared):
             try:
                 decision = stages.run(f"clock-{source['id']}", {"frames": frames, "source": source, "features": features, "experiment": experiment, "evidence_files": state["evidence_files"]},
                                       lambda source=source: resolve_source_clock(frames, source, features, experiment, metadata),
-                                      ["numerics.py", "time_coordinates.py", "workflow_inputs.py"])
+                                      ["numerics.py", "gpu_backend.py", "time_coordinates.py", "workflow_inputs.py"])
             except InputError as exc:
                 # InputError path stays dt_s=None.
                 decision = {"status": "needs_input", "method": source["clock"].get("method"), "dt_s": None, "candidate_dt_s": None,

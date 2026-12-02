@@ -11,6 +11,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from .errors import InputError
+from .gpu_backend import batched_exposure_stats, batched_shape_xcorr
 
 
 def _contains_bool(values):
@@ -111,7 +112,7 @@ def _append_interval_range(ranges, index):
         ranges.append([index, index])
 
 
-def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max_gap_s=None):
+def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max_gap_s=None, *, device=None):
     """Return exact time-weighted statistics over each detector exposure.
 
     ``valid`` requires complete exposure support. A midpoint is independently
@@ -132,8 +133,11 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
     if not np.isfinite(shifted_starts).all() or not np.isfinite(shifted_ends).all():
         raise InputError("Shifted exposure bounds must be finite", "invalid_exposure")
     gap = _gap_limit(t, max_gap_s)
+    gpu_stats = None
+    if (len(shifted_starts) >= 16 and len(t) >= 64) or device is not None:
+        gpu_stats = batched_exposure_stats(t, y, shifted_starts, shifted_ends, kind, gap, device=device)
     rows = []
-    for a, b in zip(shifted_starts, shifted_ends):
+    for exp_idx, (a, b) in enumerate(zip(shifted_starts, shifted_ends)):
         query = float(a + (b - a) / 2)
         indices, weights, bracket, point_status = _point_support(t, y, query, kind, gap)
         mid = float(sum(y[i] * w for i, w in zip(indices, weights))) if indices else None
@@ -162,6 +166,38 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
                 flags.append("nonfinite" if point_status == "nonfinite" else "gap")
             rows.append(dict(mid=mid, mean=mid, min=mid, max=mid, coverage=float(full),
                              valid=full, flags=flags, provenance=provenance))
+            continue
+        if (
+            gpu_stats is not None
+            and int(gpu_stats["first_gap"][exp_idx]) < 0
+            and int(gpu_stats["first_nonfinite"][exp_idx]) < 0
+        ):
+            ov_s = int(gpu_stats["ov_start"][exp_idx])
+            ov_e = int(gpu_stats["ov_end"][exp_idx])
+            if ov_s >= 0:
+                exposure["overlapping_row_range"] = [ov_s, ov_e]
+                exposure["supported_interval_row_ranges"] = [[ov_s, ov_e - 1]]
+            area = float(gpu_stats["area"][exp_idx])
+            covered = float(gpu_stats["covered"][exp_idx])
+            has_ext = bool(gpu_stats["has_extrema"][exp_idx])
+            duration = b - a
+            coverage = min(1.0, max(0.0, float(covered / duration)))
+            exposure["supported_duration_s"] = float(covered)
+            full = has_ext and not flags and abs(covered - duration) <= 1e-12 * duration
+            if not full:
+                flags.append("incomplete_coverage")
+            if mid is None:
+                flags.append("midpoint_unavailable")
+            rows.append(dict(
+                mid=mid,
+                mean=float(area / duration) if full else None,
+                min=float(gpu_stats["min"][exp_idx]) if full else None,
+                max=float(gpu_stats["max"][exp_idx]) if full else None,
+                coverage=coverage,
+                valid=full,
+                flags=flags,
+                provenance=provenance,
+            ))
             continue
         area, covered, extrema = 0.0, 0.0, []
         first = max(0, int(np.searchsorted(t, a, side="right")) - 1)
@@ -203,6 +239,67 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
                          min=min(extrema) if full else None, max=max(extrema) if full else None,
                           coverage=coverage, valid=full, flags=flags, provenance=provenance))
     return rows
+
+
+def sample_channel_arrays(t, values, starts, ends, offset_s=0.0, kind="continuous", max_gap_s=None, *, device=None):
+    """Vectorized/GPU float64 exposure statistics returning compact NumPy arrays."""
+    t_arr = _clock(t)
+    y_arr = _series(t_arr, values)
+    _kind(kind)
+    offset = _finite(offset_s, "offset_s")
+    s_arr, e_arr = _array(starts, "starts"), _array(ends, "ends")
+    if len(s_arr) != len(e_arr):
+        raise InputError("Exposure lengths differ", "length_mismatch")
+    if not np.isfinite(s_arr).all() or not np.isfinite(e_arr).all() or np.any(e_arr < s_arr):
+        raise InputError("Exposure bounds must be finite with end >= start", "invalid_exposure")
+    with np.errstate(over="ignore"):
+        shifted_starts, shifted_ends = s_arr + offset, e_arr + offset
+    if not np.isfinite(shifted_starts).all() or not np.isfinite(shifted_ends).all():
+        raise InputError("Shifted exposure bounds must be finite", "invalid_exposure")
+    gap = _gap_limit(t_arr, max_gap_s)
+    n_exp = len(shifted_starts)
+    queries = shifted_starts + (shifted_ends - shifted_starts) * 0.5
+    in_b = (queries >= t_arr[0]) & (queries <= t_arr[-1])
+    idx = np.clip(np.searchsorted(t_arr, queries, side="right") - 1, 0, len(t_arr) - 1)
+    idx_n = np.clip(idx + 1, 0, len(t_arr) - 1)
+    exact = in_b & (t_arr[idx] == queries)
+    has_br = in_b & (~exact) & ((idx + 1) < len(t_arr)) & ((t_arr[idx_n] - t_arr[idx]) <= gap)
+    mid = np.full(n_exp, np.nan, dtype=np.float64)
+    mid = np.where(exact & np.isfinite(y_arr[idx]), y_arr[idx], mid)
+    if kind == "step":
+        mid = np.where(has_br & np.isfinite(y_arr[idx]), y_arr[idx], mid)
+    else:
+        ok_i = has_br & np.isfinite(y_arr[idx]) & np.isfinite(y_arr[idx_n])
+        denom = np.where(ok_i, t_arr[idx_n] - t_arr[idx], 1.0)
+        w = (queries - t_arr[idx]) / denom
+        mid = np.where(ok_i, (1.0 - w) * y_arr[idx] + w * y_arr[idx_n], mid)
+
+    gpu_stats = batched_exposure_stats(t_arr, y_arr, shifted_starts, shifted_ends, kind, gap, device=device)
+    if gpu_stats is not None and not np.any(shifted_starts == shifted_ends):
+        dur = shifted_ends - shifted_starts
+        cov_dur = gpu_stats["covered"]
+        coverage = np.clip(cov_dur / dur, 0.0, 1.0)
+        no_flags = (
+            (shifted_starts >= t_arr[0])
+            & (shifted_ends <= t_arr[-1])
+            & (gpu_stats["first_gap"] < 0)
+            & (gpu_stats["first_nonfinite"] < 0)
+        )
+        full = (gpu_stats["has_extrema"] != 0) & no_flags & (np.abs(cov_dur - dur) <= 1e-12 * dur)
+        mean = np.where(full, gpu_stats["area"] / dur, np.nan)
+        vmin = np.where(full, gpu_stats["min"], np.nan)
+        vmax = np.where(full, gpu_stats["max"], np.nan)
+        return dict(mid=mid, mean=mean, min=vmin, max=vmax, coverage=coverage, valid=full)
+
+    rows = sample_channel(t_arr, y_arr, s_arr, e_arr, offset_s=offset, kind=kind, max_gap_s=max_gap_s, device="cpu")
+    return dict(
+        mid=np.array([np.nan if r["mid"] is None else r["mid"] for r in rows], dtype=np.float64),
+        mean=np.array([np.nan if r["mean"] is None else r["mean"] for r in rows], dtype=np.float64),
+        min=np.array([np.nan if r["min"] is None else r["min"] for r in rows], dtype=np.float64),
+        max=np.array([np.nan if r["max"] is None else r["max"] for r in rows], dtype=np.float64),
+        coverage=np.array([r["coverage"] for r in rows], dtype=np.float64),
+        valid=np.array([r["valid"] for r in rows], dtype=bool),
+    )
 
 
 # Unresolved clocks publish dt_s=None. Do not copy strainlink's unresolved 0. A confirmed shared clock or a coincident onset may still publish a real 0 with status resolved.
@@ -713,7 +810,7 @@ def _resolve_scan_span(frames, source, features, evidence, experiment):
 
 
 def elastic_xcorr_veto(feature_t, feature_values, onset_s, load_t, load_values, candidate_dt_s,
-                       frame_interval_s, max_gap_s=None, kind="continuous"):
+                       frame_interval_s, max_gap_s=None, kind="continuous", *, device=None):
     report = dict(veto=False, peak_r=None, peak_shift_s=None, percentile_95=None, at_edge=None, n_grid=0)
     if isinstance(frame_interval_s, (bool, np.bool_)) or isinstance(candidate_dt_s, (bool, np.bool_)):
         return report
@@ -728,13 +825,18 @@ def elastic_xcorr_veto(feature_t, feature_values, onset_s, load_t, load_values, 
     gap = _gap_limit(load_t, max_gap_s)
     steps = int(np.floor((20.0 + 1e-9) / interval))
     shifts = candidate + np.arange(-steps, steps + 1, dtype=float) * interval
-    scores = np.full(shifts.size, np.nan)
-    for index, shift in enumerate(shifts):
-        correlation, _count = _shape_correlation(
-            feature_t, feature_values, float(onset_s) - 20.0, float(onset_s) + 20.0, float(shift),
-            load_t, load_y, kind, gap)
-        if correlation is not None:
-            scores[index] = correlation
+    scores = batched_shape_xcorr(
+        feature_t,
+        feature_values,
+        float(onset_s) - 20.0,
+        float(onset_s) + 20.0,
+        shifts,
+        load_t,
+        load_y,
+        kind,
+        gap,
+        device=device,
+    )
     report["n_grid"] = int(shifts.size)
     if not np.isfinite(scores).any():
         return report

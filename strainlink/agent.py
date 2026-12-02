@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from insitulink.gpu_backend import device_context
 from strainlink.profiles import CLOCK_READERS, PROFILES, ClockError
 from strainlink.time_align import blank_outside, detect_load_rise, resolve_event_dt
 
@@ -300,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     align.add_argument("--demo", choices=sorted(PROFILES), default=None)
     align.add_argument("--frames", default=None, help="JSON frame record")
     align.add_argument("--tensile", default=None, help="JSON tensile record")
+    align.add_argument("--device", choices=("auto", "gpu", "cuda", "opencl", "cpu"), default=None)
+    align.add_argument("--no-gpu", action="store_true")
     args = parser.parse_args(argv)
     if args.command != "align":
         parser.error("unknown command")
@@ -314,7 +317,9 @@ def main(argv: list[str] | None = None) -> int:
             frames = json.load(handle)
         with open(args.tensile, encoding="utf-8") as handle:
             tensile = json.load(handle)
-    result = align_scan(frames, tensile, profile)
+    chosen_device = "cpu" if getattr(args, "no_gpu", False) else getattr(args, "device", None)
+    with device_context(chosen_device):
+        result = align_scan(frames, tensile, profile)
     print(dumps_result(result), end="")
     return 0
 

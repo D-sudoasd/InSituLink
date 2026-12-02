@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from insitulink.gpu_backend import batched_elastic_xcorr_dt
+
 RISING_BEFORE_ABS = 1e-6
 
 
@@ -171,6 +173,7 @@ def elastic_xcorr_dt(
     min_abs_corr: float = 0.5,
     min_points: int = 8,
     min_sharp: float = 0.25,
+    device: str | None = None,
 ):
     """Derivative correlation of ε and force. Levels of two slow ramps are not a clock.
 
@@ -189,16 +192,15 @@ def elastic_xcorr_dt(
     de = np.diff(eps[:n_el])
     n_grid = max(5, int(n_grid))
     dt_grid = np.linspace(float(dt_lo), float(dt_hi), n_grid)
-    scores = np.zeros(dt_grid.size, dtype=np.float64)
-    n_used = np.zeros(dt_grid.size, dtype=np.int32)
-    for i, dt in enumerate(dt_grid):
-        f_hat, after = interpolate_hold_after(t_force, force, t_e, float(dt))
-        mask = np.isfinite(f_hat) & (after == 0)
-        ok = mask[1:] & mask[:-1]
-        n_used[i] = int(ok.sum())
-        if n_used[i] < int(min_points):
-            continue
-        scores[i] = _pearson_r(de[ok], np.diff(f_hat)[ok])
+    scores, n_used = batched_elastic_xcorr_dt(
+        t_e,
+        de,
+        t_force,
+        force,
+        dt_grid,
+        min_points=int(min_points),
+        device=device,
+    )
     abs_s = np.abs(scores)
     i_peak = int(np.argmax(abs_s))
     peak = float(abs_s[i_peak])
