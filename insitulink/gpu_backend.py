@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import os
+import threading
 from typing import Any
 import warnings
 
@@ -20,6 +21,35 @@ _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("insitulink_device_overrid
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
 _AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
+_VALID_KINDS = frozenset({"continuous", "step"})
+_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
+_CL_CACHE_MAX = 8
+_CL_CACHE_LOCK = threading.RLock()
+_CUPY_LOCK = threading.RLock()
+_PYFAI_OPENCL_LOCK = threading.RLock()
+
+
+@contextmanager
+def pyfai_opencl_lock():
+    """Serialize pyFAI OpenCL integrator execution across concurrent threads."""
+    with _PYFAI_OPENCL_LOCK:
+        yield
+
+
+def _as_1d_f64(values: Any, name: str) -> np.ndarray:
+    arr = np.ascontiguousarray(values, dtype=np.float64)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be a 1D array, got shape {arr.shape}")
+    return arr
+
+
+def _validate_kind_and_gap(kind: str, gap: float) -> tuple[bool, float]:
+    if kind not in _VALID_KINDS:
+        raise ValueError(f"kind must be 'continuous' or 'step', got {kind!r}")
+    gap_f = float(gap)
+    if np.isnan(gap_f) or gap_f < 0.0:
+        raise ValueError(f"gap must be nonnegative and not NaN, got {gap!r}")
+    return kind == "step", gap_f
 
 
 @dataclass(frozen=True)
@@ -137,10 +167,7 @@ def select_opencl_device(
         try:
             devs = plat.get_devices(device_type=gpu_type) if gpu_type is not None else plat.get_devices()
         except Exception:
-            try:
-                devs = plat.get_devices()
-            except Exception:
-                continue
+            continue
         for d_idx, dev in enumerate(devs):
             fp64 = _device_supports_fp64(dev)
             if require_fp64 and not fp64:
@@ -246,8 +273,8 @@ def get_pyfai_method(device: str | None = None) -> tuple[Any, ...]:
     return ("no", "histogram", "cython")
 
 
-# Cached OpenCL context & compiled programs keyed by (plat_idx, dev_idx)
-_CL_CACHE: dict[tuple[int, int], tuple[Any, Any, Any]] = {}
+# Cached OpenCL context, queue, compiled kernels & per-device lock keyed by (plat_idx, dev_idx)
+_CL_CACHE: dict[tuple[int, int], tuple[Any, Any, dict[str, Any], threading.RLock]] = {}
 
 _OPENCL_KERNELS_SRC = r"""
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
@@ -316,7 +343,7 @@ __kernel void shape_xcorr_f64(
         const double fx = feat_y[j];
         if (!isfinite(fx)) continue;
         const double q = feat_t[j] + shift;
-        if (q < t0 || q > t_last) continue;
+        if (!(q >= t0 && q <= t_last)) continue;
         int idx = bsearch_right(load_t, n_load, q) - 1;
         if (idx < 0) continue;
         double ly = NAN;
@@ -353,7 +380,7 @@ __kernel void shape_xcorr_f64(
         const double fx = feat_y[j];
         if (!isfinite(fx)) continue;
         const double q = feat_t[j] + shift;
-        if (q < t0 || q > t_last) continue;
+        if (!(q >= t0 && q <= t_last)) continue;
         int idx = bsearch_right(load_t, n_load, q) - 1;
         if (idx < 0) continue;
         double ly = NAN;
@@ -377,10 +404,11 @@ __kernel void shape_xcorr_f64(
             cov += dx * dy;
         }
     }
-    if (ss_x == 0.0 || ss_y == 0.0) {
+    double den = sqrt(ss_x) * sqrt(ss_y);
+    if (!(den > 0.0) || !isfinite(den)) {
         out_scores[s] = NAN;
     } else {
-        out_scores[s] = cov / sqrt(ss_x * ss_y);
+        out_scores[s] = cov / den;
     }
 }
 
@@ -491,8 +519,8 @@ __kernel void elastic_deriv_xcorr_f64(
         prev_f = cur_f;
         prev_ok = cur_ok;
     }
-    double den = sqrt(ss_x * ss_y);
-    out_scores[g] = (den > 0.0) ? (cov / den) : 0.0;
+    double den = sqrt(ss_x) * sqrt(ss_y);
+    out_scores[g] = (den > 0.0 && isfinite(den)) ? (cov / den) : 0.0;
 }
 
 __kernel void exposure_stats_f64(
@@ -719,33 +747,39 @@ _CUPY_MOD = None
 
 def _get_opencl_runtime(plat_idx: int, dev_idx: int):
     key = (plat_idx, dev_idx)
-    if key in _CL_CACHE:
-        return _CL_CACHE[key]
-    import pyopencl as cl
+    with _CL_CACHE_LOCK:
+        cached = _CL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        import pyopencl as cl
 
-    plat = cl.get_platforms()[plat_idx]
-    dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
-    ctx = cl.Context([dev])
-    queue = cl.CommandQueue(ctx)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        prg = cl.Program(ctx, _OPENCL_KERNELS_SRC).build()
-        kernels = {
-            "shape_xcorr_f64": cl.Kernel(prg, "shape_xcorr_f64"),
-            "elastic_deriv_xcorr_f64": cl.Kernel(prg, "elastic_deriv_xcorr_f64"),
-            "exposure_stats_f64": cl.Kernel(prg, "exposure_stats_f64"),
-        }
-    _CL_CACHE[key] = (ctx, queue, kernels)
-    return ctx, queue, kernels
+        plat = cl.get_platforms()[plat_idx]
+        dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
+        ctx = cl.Context([dev])
+        queue = cl.CommandQueue(ctx)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            prg = cl.Program(ctx, _OPENCL_KERNELS_SRC).build()
+            kernels = {
+                "shape_xcorr_f64": cl.Kernel(prg, "shape_xcorr_f64"),
+                "elastic_deriv_xcorr_f64": cl.Kernel(prg, "elastic_deriv_xcorr_f64"),
+                "exposure_stats_f64": cl.Kernel(prg, "exposure_stats_f64"),
+            }
+        if len(_CL_CACHE) >= _CL_CACHE_MAX:
+            _CL_CACHE.pop(next(iter(_CL_CACHE)))
+        entry = (ctx, queue, kernels, threading.RLock())
+        _CL_CACHE[key] = entry
+        return entry
 
 
 def _get_cupy_exposure_kernel():
     global _CUPY_MOD
     import cupy as cp
 
-    if _CUPY_MOD is None:
-        _CUPY_MOD = cp.RawModule(code=_CUDA_KERNELS_SRC)
-    return _CUPY_MOD.get_function("exposure_stats_f64")
+    with _CUPY_LOCK:
+        if _CUPY_MOD is None:
+            _CUPY_MOD = cp.RawModule(code=_CUDA_KERNELS_SRC)
+        return _CUPY_MOD.get_function("exposure_stats_f64")
 
 
 def _shape_xcorr_vectorized_xp(
@@ -809,8 +843,9 @@ def _shape_xcorr_vectorized_xp(
     ss_y = xp.sum(dy * dy, axis=1)
     cov = xp.sum(dx * dy, axis=1)
 
-    ok_r = (counts >= 8) & (ss_x > 0.0) & (ss_y > 0.0)
-    denom_r = xp.where(ok_r, xp.sqrt(ss_x * ss_y), 1.0)
+    den = xp.sqrt(ss_x) * xp.sqrt(ss_y)
+    ok_r = (counts >= 8) & (den > 0.0) & xp.isfinite(den)
+    denom_r = xp.where(ok_r, den, 1.0)
     scores = xp.where(ok_r, cov / denom_r, xp.nan)
     return cp_to_numpy(scores)
 
@@ -835,21 +870,24 @@ def batched_shape_xcorr(
     device: str | None = None,
 ) -> np.ndarray:
     """Evaluate Pearson shape correlation over a shift grid in float64 on GPU/CPU."""
-    ft_all = np.asarray(feature_t, dtype=np.float64)
-    fy_all = np.asarray(feature_values, dtype=np.float64)
-    sh_all = np.asarray(shifts, dtype=np.float64)
+    ft_all = _as_1d_f64(feature_t, "feature_t")
+    fy_all = _as_1d_f64(feature_values, "feature_values")
+    if ft_all.size != fy_all.size:
+        raise ValueError(f"feature_t ({ft_all.size}) and feature_values ({fy_all.size}) lengths differ")
+    sh_all = _as_1d_f64(shifts, "shifts")
+    lt = _as_1d_f64(load_t, "load_t")
+    ly = _as_1d_f64(load_y, "load_y")
+    if lt.size != ly.size:
+        raise ValueError(f"load_t ({lt.size}) and load_y ({ly.size}) lengths differ")
+    is_step, gap_f = _validate_kind_and_gap(kind, gap)
+
     if sh_all.size == 0:
         return np.empty(0, dtype=np.float64)
     win_mask = (ft_all >= float(t0)) & (ft_all <= float(t1)) & np.isfinite(fy_all)
     ft = np.ascontiguousarray(ft_all[win_mask], dtype=np.float64)
     fy = np.ascontiguousarray(fy_all[win_mask], dtype=np.float64)
-    if ft.size < 8 or load_t.size == 0:
+    if ft.size < 8 or lt.size == 0:
         return np.full(sh_all.size, np.nan, dtype=np.float64)
-
-    lt = np.ascontiguousarray(load_t, dtype=np.float64)
-    ly = np.ascontiguousarray(load_y, dtype=np.float64)
-    is_step = kind == "step"
-    gap_f = float(gap)
 
     info = get_gpu_backend(device, require_fp64=True)
     bytes_per_shift = max(64, ft.size * 64)
@@ -875,6 +913,8 @@ def batched_shape_xcorr(
                         raise
                     cur_chunk = max(16, cur_chunk // 2)
             return out
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -882,34 +922,36 @@ def batched_shape_xcorr(
         try:
             import pyopencl as cl
 
-            ctx, queue, kernels = _get_opencl_runtime(info.platform_index, info.device_index)
+            ctx, queue, kernels, cl_lock = _get_opencl_runtime(info.platform_index, info.device_index)
             mf = cl.mem_flags
-            sh_contig = np.ascontiguousarray(sh_all, dtype=np.float64)
-            out = np.empty(sh_contig.size, dtype=np.float64)
-            d_ft = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ft)
-            d_fy = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=fy)
-            d_lt = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=lt)
-            d_ly = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ly)
-            d_sh = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=sh_contig)
-            d_out = cl.Buffer(ctx, mf.WRITE_ONLY, out.nbytes)
-            kernels["shape_xcorr_f64"](
-                queue,
-                (int(sh_contig.size),),
-                None,
-                d_ft,
-                d_fy,
-                np.int32(ft.size),
-                d_lt,
-                d_ly,
-                np.int32(lt.size),
-                d_sh,
-                np.int32(sh_contig.size),
-                np.float64(gap_f),
-                np.int32(1 if is_step else 0),
-                d_out,
-            )
-            cl.enqueue_copy(queue, out, d_out).wait()
+            out = np.empty(sh_all.size, dtype=np.float64)
+            with cl_lock:
+                d_ft = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ft)
+                d_fy = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=fy)
+                d_lt = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=lt)
+                d_ly = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ly)
+                d_sh = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=sh_all)
+                d_out = cl.Buffer(ctx, mf.WRITE_ONLY, out.nbytes)
+                kernels["shape_xcorr_f64"](
+                    queue,
+                    (int(sh_all.size),),
+                    None,
+                    d_ft,
+                    d_fy,
+                    np.int32(ft.size),
+                    d_lt,
+                    d_ly,
+                    np.int32(lt.size),
+                    d_sh,
+                    np.int32(sh_all.size),
+                    np.float64(gap_f),
+                    np.int32(1 if is_step else 0),
+                    d_out,
+                )
+                cl.enqueue_copy(queue, out, d_out).wait()
             return out
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -968,8 +1010,8 @@ def _elastic_deriv_xcorr_xp(
     my = xp.sum(y_v, axis=1) / safe_n
     dx = xp.where(ok, dfe[None, :] - mx[:, None], 0.0)
     dy = xp.where(ok, df - my[:, None], 0.0)
-    den = xp.sqrt(xp.sum(dx * dx, axis=1) * xp.sum(dy * dy, axis=1))
-    valid_r = (n_used >= int(min_points)) & (n_used >= 2) & (den > 0.0)
+    den = xp.sqrt(xp.sum(dx * dx, axis=1)) * xp.sqrt(xp.sum(dy * dy, axis=1))
+    valid_r = (n_used >= int(min_points)) & (n_used >= 2) & (den > 0.0) & xp.isfinite(den)
     safe_den = xp.where(valid_r, den, 1.0)
     scores = xp.where(valid_r, xp.sum(dx * dy, axis=1) / safe_den, 0.0)
     return cp_to_numpy(scores), cp_to_numpy(n_used)
@@ -986,11 +1028,19 @@ def batched_elastic_xcorr_dt(
     device: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate strainlink derivative cross-correlation across dt_grid on GPU/CPU."""
-    te = np.ascontiguousarray(t_e, dtype=np.float64)
-    dfe = np.ascontiguousarray(de, dtype=np.float64)
-    tf = np.ascontiguousarray(t_force, dtype=np.float64)
-    ff = np.ascontiguousarray(force, dtype=np.float64)
-    dts = np.ascontiguousarray(dt_grid, dtype=np.float64)
+    te = _as_1d_f64(t_e, "t_e")
+    dfe = _as_1d_f64(de, "de")
+    tf = _as_1d_f64(t_force, "t_force")
+    ff = _as_1d_f64(force, "force")
+    dts = _as_1d_f64(dt_grid, "dt_grid")
+    if tf.size != ff.size:
+        raise ValueError(f"t_force ({tf.size}) and force ({ff.size}) lengths differ")
+    expected_de = max(0, te.size - 1)
+    if dfe.size != expected_de:
+        raise ValueError(f"de length ({dfe.size}) must equal max(0, len(t_e) - 1) ({expected_de})")
+    min_pts = int(min_points)
+    if min_pts < 0:
+        raise ValueError(f"min_points must be nonnegative, got {min_points!r}")
 
     if dts.size == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int32)
@@ -1012,7 +1062,7 @@ def batched_elastic_xcorr_dt(
             while pos < dts.size:
                 end = min(dts.size, pos + cur_chunk)
                 try:
-                    s_c, n_c = _elastic_deriv_xcorr_xp(cp, te, dfe, tf, ff, dts[pos:end], min_points)
+                    s_c, n_c = _elastic_deriv_xcorr_xp(cp, te, dfe, tf, ff, dts[pos:end], min_pts)
                     scores[pos:end] = s_c
                     n_used[pos:end] = n_c
                     pos = end
@@ -1022,6 +1072,8 @@ def batched_elastic_xcorr_dt(
                         raise
                     cur_chunk = max(16, cur_chunk // 2)
             return scores, n_used
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -1029,36 +1081,39 @@ def batched_elastic_xcorr_dt(
         try:
             import pyopencl as cl
 
-            ctx, queue, kernels = _get_opencl_runtime(info.platform_index, info.device_index)
+            ctx, queue, kernels, cl_lock = _get_opencl_runtime(info.platform_index, info.device_index)
             mf = cl.mem_flags
             scores = np.empty(dts.size, dtype=np.float64)
             n_used = np.empty(dts.size, dtype=np.int32)
-            d_te = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=te)
-            d_de = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=dfe)
-            d_tf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=tf)
-            d_ff = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ff)
-            d_dts = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=dts)
-            d_scores = cl.Buffer(ctx, mf.WRITE_ONLY, scores.nbytes)
-            d_nused = cl.Buffer(ctx, mf.WRITE_ONLY, n_used.nbytes)
-            kernels["elastic_deriv_xcorr_f64"](
-                queue,
-                (int(dts.size),),
-                None,
-                d_te,
-                d_de,
-                np.int32(te.size),
-                d_tf,
-                d_ff,
-                np.int32(tf.size),
-                d_dts,
-                np.int32(dts.size),
-                np.int32(min_points),
-                d_scores,
-                d_nused,
-            )
-            cl.enqueue_copy(queue, scores, d_scores)
-            cl.enqueue_copy(queue, n_used, d_nused).wait()
+            with cl_lock:
+                d_te = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=te)
+                d_de = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=dfe)
+                d_tf = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=tf)
+                d_ff = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=ff)
+                d_dts = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=dts)
+                d_scores = cl.Buffer(ctx, mf.WRITE_ONLY, scores.nbytes)
+                d_nused = cl.Buffer(ctx, mf.WRITE_ONLY, n_used.nbytes)
+                kernels["elastic_deriv_xcorr_f64"](
+                    queue,
+                    (int(dts.size),),
+                    None,
+                    d_te,
+                    d_de,
+                    np.int32(te.size),
+                    d_tf,
+                    d_ff,
+                    np.int32(tf.size),
+                    d_dts,
+                    np.int32(dts.size),
+                    np.int32(min_pts),
+                    d_scores,
+                    d_nused,
+                )
+                cl.enqueue_copy(queue, scores, d_scores)
+                cl.enqueue_copy(queue, n_used, d_nused).wait()
             return scores, n_used
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -1066,7 +1121,7 @@ def batched_elastic_xcorr_dt(
     n_used = np.empty(dts.size, dtype=np.int32)
     for pos in range(0, dts.size, max(256, chunk)):
         end = min(dts.size, pos + max(256, chunk))
-        s_c, n_c = _elastic_deriv_xcorr_xp(np, te, dfe, tf, ff, dts[pos:end], min_points)
+        s_c, n_c = _elastic_deriv_xcorr_xp(np, te, dfe, tf, ff, dts[pos:end], min_pts)
         scores[pos:end] = s_c
         n_used[pos:end] = n_c
     return scores, n_used
@@ -1083,19 +1138,23 @@ def batched_exposure_stats(
     device: str | None = None,
 ) -> dict[str, np.ndarray] | None:
     """Compute exact float64 exposure-interval statistics on GPU (CuPy or OpenCL)."""
-    n_exp = int(starts.size)
-    if n_exp == 0 or t.size < 2:
+    t_c = _as_1d_f64(t, "t")
+    y_c = _as_1d_f64(y, "y")
+    s_c = _as_1d_f64(starts, "starts")
+    e_c = _as_1d_f64(ends, "ends")
+    if t_c.size != y_c.size:
+        raise ValueError(f"t ({t_c.size}) and y ({y_c.size}) lengths differ")
+    if s_c.size != e_c.size:
+        raise ValueError(f"starts ({s_c.size}) and ends ({e_c.size}) lengths differ")
+    is_step_b, gap_f = _validate_kind_and_gap(kind, gap)
+
+    n_exp = int(s_c.size)
+    if n_exp == 0 or t_c.size < 2:
         return None
     info = get_gpu_backend(device, require_fp64=True)
     if info.backend == "cpu":
         return None
-
-    t_c = np.ascontiguousarray(t, dtype=np.float64)
-    y_c = np.ascontiguousarray(y, dtype=np.float64)
-    s_c = np.ascontiguousarray(starts, dtype=np.float64)
-    e_c = np.ascontiguousarray(ends, dtype=np.float64)
-    is_step = 1 if kind == "step" else 0
-    gap_f = float(gap)
+    is_step = 1 if is_step_b else 0
 
     if info.backend == "cupy":
         try:
@@ -1184,6 +1243,8 @@ def batched_exposure_stats(
                 "first_gap": out_fgap,
                 "first_nonfinite": out_fnf,
             }
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
 
@@ -1191,7 +1252,7 @@ def batched_exposure_stats(
         try:
             import pyopencl as cl
 
-            ctx, queue, kernels = _get_opencl_runtime(info.platform_index, info.device_index)
+            ctx, queue, kernels, cl_lock = _get_opencl_runtime(info.platform_index, info.device_index)
             mf = cl.mem_flags
             out_area = np.empty(n_exp, dtype=np.float64)
             out_cov = np.empty(n_exp, dtype=np.float64)
@@ -1203,51 +1264,52 @@ def batched_exposure_stats(
             out_fgap = np.empty(n_exp, dtype=np.int32)
             out_fnf = np.empty(n_exp, dtype=np.int32)
 
-            d_t = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=t_c)
-            d_y = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=y_c)
-            d_s = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=s_c)
-            d_e = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=e_c)
-            d_area = cl.Buffer(ctx, mf.WRITE_ONLY, out_area.nbytes)
-            d_cov = cl.Buffer(ctx, mf.WRITE_ONLY, out_cov.nbytes)
-            d_min = cl.Buffer(ctx, mf.WRITE_ONLY, out_min.nbytes)
-            d_max = cl.Buffer(ctx, mf.WRITE_ONLY, out_max.nbytes)
-            d_ovs = cl.Buffer(ctx, mf.WRITE_ONLY, out_ovs.nbytes)
-            d_ove = cl.Buffer(ctx, mf.WRITE_ONLY, out_ove.nbytes)
-            d_ext = cl.Buffer(ctx, mf.WRITE_ONLY, out_ext.nbytes)
-            d_fgap = cl.Buffer(ctx, mf.WRITE_ONLY, out_fgap.nbytes)
-            d_fnf = cl.Buffer(ctx, mf.WRITE_ONLY, out_fnf.nbytes)
+            with cl_lock:
+                d_t = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=t_c)
+                d_y = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=y_c)
+                d_s = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=s_c)
+                d_e = cl.Buffer(ctx, mf.READ_ONLY | mf.COPY_HOST_PTR, hostbuf=e_c)
+                d_area = cl.Buffer(ctx, mf.WRITE_ONLY, out_area.nbytes)
+                d_cov = cl.Buffer(ctx, mf.WRITE_ONLY, out_cov.nbytes)
+                d_min = cl.Buffer(ctx, mf.WRITE_ONLY, out_min.nbytes)
+                d_max = cl.Buffer(ctx, mf.WRITE_ONLY, out_max.nbytes)
+                d_ovs = cl.Buffer(ctx, mf.WRITE_ONLY, out_ovs.nbytes)
+                d_ove = cl.Buffer(ctx, mf.WRITE_ONLY, out_ove.nbytes)
+                d_ext = cl.Buffer(ctx, mf.WRITE_ONLY, out_ext.nbytes)
+                d_fgap = cl.Buffer(ctx, mf.WRITE_ONLY, out_fgap.nbytes)
+                d_fnf = cl.Buffer(ctx, mf.WRITE_ONLY, out_fnf.nbytes)
 
-            kernels["exposure_stats_f64"](
-                queue,
-                (n_exp,),
-                None,
-                d_t,
-                d_y,
-                np.int32(t_c.size),
-                d_s,
-                d_e,
-                np.int32(n_exp),
-                np.float64(gap_f),
-                np.int32(is_step),
-                d_area,
-                d_cov,
-                d_min,
-                d_max,
-                d_ovs,
-                d_ove,
-                d_ext,
-                d_fgap,
-                d_fnf,
-            )
-            cl.enqueue_copy(queue, out_area, d_area)
-            cl.enqueue_copy(queue, out_cov, d_cov)
-            cl.enqueue_copy(queue, out_min, d_min)
-            cl.enqueue_copy(queue, out_max, d_max)
-            cl.enqueue_copy(queue, out_ovs, d_ovs)
-            cl.enqueue_copy(queue, out_ove, d_ove)
-            cl.enqueue_copy(queue, out_ext, d_ext)
-            cl.enqueue_copy(queue, out_fgap, d_fgap)
-            cl.enqueue_copy(queue, out_fnf, d_fnf).wait()
+                kernels["exposure_stats_f64"](
+                    queue,
+                    (n_exp,),
+                    None,
+                    d_t,
+                    d_y,
+                    np.int32(t_c.size),
+                    d_s,
+                    d_e,
+                    np.int32(n_exp),
+                    np.float64(gap_f),
+                    np.int32(is_step),
+                    d_area,
+                    d_cov,
+                    d_min,
+                    d_max,
+                    d_ovs,
+                    d_ove,
+                    d_ext,
+                    d_fgap,
+                    d_fnf,
+                )
+                cl.enqueue_copy(queue, out_area, d_area)
+                cl.enqueue_copy(queue, out_cov, d_cov)
+                cl.enqueue_copy(queue, out_min, d_min)
+                cl.enqueue_copy(queue, out_max, d_max)
+                cl.enqueue_copy(queue, out_ovs, d_ovs)
+                cl.enqueue_copy(queue, out_ove, d_ove)
+                cl.enqueue_copy(queue, out_ext, d_ext)
+                cl.enqueue_copy(queue, out_fgap, d_fgap)
+                cl.enqueue_copy(queue, out_fnf, d_fnf).wait()
             return {
                 "area": out_area,
                 "covered": out_cov,
@@ -1259,9 +1321,44 @@ def batched_exposure_stats(
                 "first_gap": out_fgap,
                 "first_nonfinite": out_fnf,
             }
+        except _VALIDATION_ERRORS:
+            raise
         except Exception:
             pass
     return None
+
+
+def _eval_pvoigt_res_jac_cp(
+    cp: Any,
+    par: Any,
+    gx: Any,
+    gy: Any,
+    dx_rel: Any,
+    ln2_4: float,
+) -> tuple[Any, Any]:
+    """Evaluate batched pseudo-Voigt residuals and Jacobian on CuPy without loop closures."""
+    h = par[:, 0:1]
+    c = par[:, 1:2]
+    w = par[:, 2:3]
+    eta = par[:, 3:4]
+    ic = par[:, 4:5]
+    gr = par[:, 5:6]
+    z = (gx - c) / w
+    z2 = z * z
+    lor = 1.0 / (1.0 + 4.0 * z2)
+    gau = cp.exp(-ln2_4 * z2)
+    prof = eta * lor + (1.0 - eta) * gau
+    mod = h * prof + ic + gr * dx_rel
+    res = mod - gy
+    dprof_dz = eta * (-8.0 * z * lor * lor) + (1.0 - eta) * (-2.0 * ln2_4 * z * gau)
+    jac = cp.empty((int(gx.shape[0]), int(gx.shape[1]), 6), dtype=cp.float64)
+    jac[:, :, 0] = prof
+    jac[:, :, 1] = h * dprof_dz * (-1.0 / w)
+    jac[:, :, 2] = h * dprof_dz * (-z / w)
+    jac[:, :, 3] = h * (lor - gau)
+    jac[:, :, 4] = 1.0
+    jac[:, :, 5] = dx_rel
+    return res, jac
 
 
 def fit_peaks_batch_gpu(
@@ -1278,6 +1375,16 @@ def fit_peaks_batch_gpu(
     anomalous peak count, active bounds, or non-uniform window length so the
     caller runs ``fit_peak`` as an exact fallback.
     """
+    if not isinstance(window, dict) or "lower" not in window or "upper" not in window:
+        raise ValueError("window must be a dict with 'lower' and 'upper' bounds")
+    lower_w = float(window["lower"])
+    upper_w = float(window["upper"])
+    if not np.isfinite(lower_w) or not np.isfinite(upper_w) or lower_w >= upper_w:
+        raise ValueError("window bounds must be finite with lower < upper")
+    snr_min_f = float(snr_min)
+    if not np.isfinite(snr_min_f) or snr_min_f <= 0.0:
+        raise ValueError("snr_min must be a positive finite number")
+
     n_spec = len(spectra)
     if n_spec < 8:
         return None
@@ -1285,13 +1392,13 @@ def fit_peaks_batch_gpu(
     if info.backend != "cupy":
         return None
 
-    lower_w = float(window["lower"])
-    upper_w = float(window["upper"])
     xs: list[np.ndarray] = []
     ys: list[np.ndarray] = []
     for axis, intensity in spectra:
-        x = np.asarray(axis, dtype=np.float64)
-        y = np.asarray(intensity, dtype=np.float64)
+        x = _as_1d_f64(axis, "axis")
+        y = _as_1d_f64(intensity, "intensity")
+        if x.size != y.size:
+            raise ValueError(f"axis ({x.size}) and intensity ({y.size}) lengths differ")
         keep = np.isfinite(x) & np.isfinite(y) & (x >= lower_w) & (x <= upper_w)
         xw, yw = x[keep], y[keep]
         if xw.size < 12:
@@ -1340,7 +1447,7 @@ def fit_peaks_batch_gpu(
             xe = xi[edge_idx] - refs[i]
             slope0, bg0 = np.polyfit(xe, smooth[edge_idx], 1)
             corrected = smooth - (bg0 + slope0 * (xi - refs[i]))
-            peaks, _props = find_peaks(corrected, prominence=snr_min * noise, distance=3)
+            peaks, _props = find_peaks(corrected, prominence=snr_min_f * noise, distance=3)
             if len(peaks) != 1:
                 continue
             idx0 = int(peaks[0])
@@ -1393,31 +1500,7 @@ def fit_peaks_batch_gpu(
             eye6 = cp.eye(6, dtype=cp.float64)[None, :, :]
             dx_rel = gx - gref
 
-            def eval_res_jac(par):
-                h = par[:, 0:1]
-                c = par[:, 1:2]
-                w = par[:, 2:3]
-                eta = par[:, 3:4]
-                ic = par[:, 4:5]
-                gr = par[:, 5:6]
-                z = (gx - c) / w
-                z2 = z * z
-                lor = 1.0 / (1.0 + 4.0 * z2)
-                gau = cp.exp(-ln2_4 * z2)
-                prof = eta * lor + (1.0 - eta) * gau
-                mod = h * prof + ic + gr * dx_rel
-                res = mod - gy
-                dprof_dz = eta * (-8.0 * z * lor * lor) + (1.0 - eta) * (-2.0 * ln2_4 * z * gau)
-                jac = cp.empty((b_len, m_pts, 6), dtype=cp.float64)
-                jac[:, :, 0] = prof
-                jac[:, :, 1] = h * dprof_dz * (-1.0 / w)
-                jac[:, :, 2] = h * dprof_dz * (-z / w)
-                jac[:, :, 3] = h * (lor - gau)
-                jac[:, :, 4] = 1.0
-                jac[:, :, 5] = dx_rel
-                return res, jac
-
-            res, jac = eval_res_jac(gp)
+            res, jac = _eval_pvoigt_res_jac_cp(cp, gp, gx, gy, dx_rel, ln2_4)
             cost = 0.5 * cp.sum(res * res, axis=1)
 
             for _it in range(28):
@@ -1431,7 +1514,7 @@ def fit_peaks_batch_gpu(
                 except Exception:
                     break
                 cand_p = cp.clip(gp + step, glow, gupp)
-                cand_res, cand_jac = eval_res_jac(cand_p)
+                cand_res, cand_jac = _eval_pvoigt_res_jac_cp(cp, cand_p, gx, gy, dx_rel, ln2_4)
                 cand_cost = 0.5 * cp.sum(cand_res * cand_res, axis=1)
                 accept = cand_cost < cost
                 gp = cp.where(accept[:, None], cand_p, gp)
@@ -1479,7 +1562,7 @@ def fit_peaks_batch_gpu(
                     "eta": float(eta_v),
                     "n_points": int(m_pts),
                 }
-                if snr < snr_min:
+                if snr < snr_min_f:
                     continue
                 if c_v - xi[0] < max(sp * 2.0, w_v * 0.5) or xi[-1] - c_v < max(sp * 2.0, w_v * 0.5):
                     continue
@@ -1487,6 +1570,8 @@ def fit_peaks_batch_gpu(
                     if np.linalg.matrix_rank(hjtj[k_idx]) < 6:
                         continue
                     cov = np.linalg.inv(hjtj[k_idx]) * float(hrss[k_idx]) / float(m_pts - 6)
+                    if not np.isfinite(cov[1, 1]) or cov[1, 1] < 0.0:
+                        continue
                     sigma = float(np.sqrt(cov[1, 1]))
                 except np.linalg.LinAlgError:
                     continue
@@ -1494,5 +1579,7 @@ def fit_peaks_batch_gpu(
                     continue
                 results[orig_i] = {**diagnostics, "center_sigma": sigma, "status": "valid", "reason": ""}
         return results
+    except _VALIDATION_ERRORS:
+        raise
     except Exception:
         return None

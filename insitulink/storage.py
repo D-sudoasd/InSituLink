@@ -238,7 +238,7 @@ def _reserve_writer_marker(path):
             if path.is_dir():
                 # An empty marker from an interrupted current writer is safe to reuse.
                 if path.is_symlink() or any(path.iterdir()):
-                    raise InputError("Cannot verify the existing output lock directory", "output_locked")
+                    raise InputError("Cannot verify the existing output lock directory", "output_locked") from None
                 return
             try:
                 owner = json.loads(path.read_text(encoding="utf-8"))
@@ -250,7 +250,7 @@ def _reserve_writer_marker(path):
             except (ValueError, TypeError, KeyError, OSError) as exc:
                 raise InputError("Cannot verify the existing output lock", "output_locked") from exc
             if _alive(pid):
-                raise InputError("Another process owns this result directory", "output_locked", pid=pid)
+                raise InputError("Another process owns this result directory", "output_locked", pid=pid) from None
             try:
                 path.unlink()
             except FileNotFoundError:

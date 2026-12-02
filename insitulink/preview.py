@@ -19,7 +19,7 @@ from scipy.optimize import least_squares
 from scipy.signal import find_peaks, peak_widths
 
 from .errors import InputError
-from .gpu_backend import auto_cpu_workers, fit_peaks_batch_gpu, get_pyfai_method
+from .gpu_backend import auto_cpu_workers, fit_peaks_batch_gpu, get_pyfai_method, pyfai_opencl_lock
 from .inputs import canonical_source_file, resolve_input_path
 
 
@@ -35,8 +35,8 @@ def _positive(value, name):
         raise InputError(f"{name} must be a positive finite number", "preview_invalid_config", field=name)
     try:
         number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        raise InputError(f"{name} must be a positive finite number", "preview_invalid_config", field=name)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise InputError(f"{name} must be a positive finite number", "preview_invalid_config", field=name) from exc
     if not np.isfinite(number) or number <= 0:
         raise InputError(f"{name} must be a positive finite number", "preview_invalid_config", field=name)
     return number
@@ -312,7 +312,7 @@ def _images(config, frames, base_dir, output_dir, *, device=None):
         else:
             loaded_frames = [_read_single_frame(f) for f in batch_frames]
 
-        for offset_idx, (frame, data) in enumerate(zip(batch_frames, loaded_frames)):
+        for offset_idx, (frame, data) in enumerate(zip(batch_frames, loaded_frames, strict=True)):
             number = chunk_start + offset_idx
             mask = ~np.isfinite(data)
             for addition in (integrator.detector.mask, user_mask):
@@ -328,7 +328,11 @@ def _images(config, frames, base_dir, output_dir, *, device=None):
             try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
-                    integrated = integrator.integrate1d(clean_data, npt, **kwargs)
+                    if len(active_method) >= 3 and active_method[2] == "opencl":
+                        with pyfai_opencl_lock():
+                            integrated = integrator.integrate1d(clean_data, npt, **kwargs)
+                    else:
+                        integrated = integrator.integrate1d(clean_data, npt, **kwargs)
             except Exception as exc:
                 if active_method != fallback_method:
                     active_method = fallback_method
@@ -367,7 +371,7 @@ def _automatic_windows(spectra, max_peaks, snr_min):
         peaks, props, _ = _candidates(x, y, snr_min)
         widths = peak_widths(gaussian_filter1d(y, 1), peaks)[0] * np.median(np.diff(x)) if len(peaks) else []
         candidates.append([(float(x[p]), max(float(w)*3, float(np.ptp(x))*.015), float(prom))
-                           for p, w, prom in zip(peaks, widths, props["prominences"])])
+                           for p, w, prom in zip(peaks, widths, props["prominences"], strict=True)])
     common = []
     for center, halfwidth, prominence in candidates[0]:
         matches = [[p for p in values if abs(p[0]-center) < halfwidth*.5] for values in candidates[1:]]
@@ -427,7 +431,7 @@ def extract_features(config: dict, frames: list[dict], base_dir: Path, output_di
             raise InputError("Image preview needs a raw source_file for every frame", "preview_missing_input", field="source_file")
     base_dir, output_dir = Path(base_dir), Path(output_dir)
     config, frames = _canonical_identities(config, frames, base_dir)
-    if any(right["t_mid_s"] <= left["t_mid_s"] for left, right in zip(frames, frames[1:])):
+    if any(right["t_mid_s"] <= left["t_mid_s"] for left, right in zip(frames, frames[1:], strict=False)):
         raise InputError("Preview frame times must increase in acquisition order", "preview_nonmonotonic_time")
     baseline_indices = _baseline_indices(config.get("baseline_frames"), frames)
     snr_min = _positive(config.get("snr_min", 5), "snr_min")
@@ -462,7 +466,7 @@ def extract_features(config: dict, frames: list[dict], base_dir: Path, output_di
         peak_rows = []
         previous = None
         gpu_fits = None if overlap else fit_peaks_batch_gpu(spectra, window, snr_min=snr_min, device=eff_device)
-        for frame_idx, (frame, (x, y)) in enumerate(zip(frames, spectra)):
+        for frame_idx, (frame, (x, y)) in enumerate(zip(frames, spectra, strict=True)):
             if overlap:
                 fit = _invalid("overlapping_windows")
             elif gpu_fits is not None and gpu_fits[frame_idx] is not None:
