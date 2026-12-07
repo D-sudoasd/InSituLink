@@ -11,7 +11,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from .errors import InputError
-from .gpu_backend import batched_exposure_stats, batched_shape_xcorr
+from .gpu_backend import batched_exposure_stats, batched_shape_xcorr, resolve_device_preference
 
 
 def _contains_bool(values):
@@ -119,6 +119,7 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
     sampled, including exact isolated finite samples. A step sample holds on
     [t[i], t[i+1]); a nonfinite sample ends that hold at its own timestamp.
     """
+    pref = resolve_device_preference(device)
     t = _clock(t)
     y = _series(t, values)
     _kind(kind)
@@ -134,7 +135,7 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
         raise InputError("Shifted exposure bounds must be finite", "invalid_exposure")
     gap = _gap_limit(t, max_gap_s)
     gpu_stats = None
-    if (len(shifted_starts) >= 16 and len(t) >= 64) or device is not None:
+    if pref != "cpu" and ((len(shifted_starts) >= 16 and len(t) >= 64) or pref in {"cupy", "opencl"}):
         gpu_stats = batched_exposure_stats(t, y, shifted_starts, shifted_ends, kind, gap, device=device)
     rows = []
     for exp_idx, (a, b) in enumerate(zip(shifted_starts, shifted_ends, strict=True)):
@@ -243,6 +244,7 @@ def sample_channel(t, values, starts, ends, offset_s=0.0, kind="continuous", max
 
 def sample_channel_arrays(t, values, starts, ends, offset_s=0.0, kind="continuous", max_gap_s=None, *, device=None):
     """Vectorized/GPU float64 exposure statistics returning compact NumPy arrays."""
+    resolve_device_preference(device)
     t_arr = _clock(t)
     y_arr = _series(t_arr, values)
     _kind(kind)
@@ -811,6 +813,7 @@ def _resolve_scan_span(frames, source, features, evidence, experiment):
 
 def elastic_xcorr_veto(feature_t, feature_values, onset_s, load_t, load_values, candidate_dt_s,
                        frame_interval_s, max_gap_s=None, kind="continuous", *, device=None):
+    resolve_device_preference(device)
     report = dict(veto=False, peak_r=None, peak_shift_s=None, percentile_95=None, at_edge=None, n_grid=0)
     if isinstance(frame_interval_s, (bool, np.bool_)) or isinstance(candidate_dt_s, (bool, np.bool_)):
         return report

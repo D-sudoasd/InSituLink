@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from insitulink.gpu_backend import batched_elastic_xcorr_dt
+from insitulink.gpu_backend import batched_elastic_xcorr_dt, resolve_device_preference
 
 RISING_BEFORE_ABS = 1e-6
 
@@ -179,6 +179,7 @@ def elastic_xcorr_dt(
 
     Returns ``(dt, peak_abs_corr, ok)``. ``ok`` is false for a weak or edge peak.
     """
+    resolve_device_preference(device)
     t_mid = _as_float_array(t_mid)
     eps = _as_float_array(eps)
     t_force = _as_float_array(t_force)
@@ -286,6 +287,7 @@ def resolve_event_dt(
     load_status: str = "found",
 ) -> dict[str, Any]:
     """Choose Δt. Unresolved results publish 0 and keep the rejected candidate."""
+    resolve_device_preference()
     t_mid = _as_float_array(t_mid)
     eps = _as_float_array(eps)
     t_force = _as_float_array(t_force)

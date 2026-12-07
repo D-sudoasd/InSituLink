@@ -19,11 +19,31 @@ from scipy.optimize import least_squares
 from scipy.signal import find_peaks, peak_widths
 
 from .errors import InputError
-from .gpu_backend import auto_cpu_workers, fit_peaks_batch_gpu, get_pyfai_method, pyfai_opencl_lock
+from .gpu_backend import (
+    active_device_override,
+    auto_cpu_workers,
+    fit_peaks_batch_gpu,
+    get_pyfai_method,
+    pyfai_opencl_lock,
+    resolve_device_preference,
+)
 from .inputs import canonical_source_file, resolve_input_path
 
 
 AXES = {"d_A", "q_A^-1", "two_theta_deg"}
+
+
+def _resolve_preview_device(config, device):
+    if device is not None:
+        resolve_device_preference(device)
+        return device
+    config_device = config.get("device") if isinstance(config, dict) else None
+    if config_device is not None:
+        resolve_device_preference(config_device)
+    override = active_device_override()
+    eff_device = override if override is not None else config_device
+    resolve_device_preference(eff_device)
+    return eff_device
 # Preserve existing frame/custom columns in peak rows. Only the new declaration
 # and nested provenance records belong exclusively to frame_records/manifest.
 _FRAME_PROVENANCE_FIELDS = frozenset({"source_file_declared", "dataset_declared", "declared_source",
@@ -221,6 +241,8 @@ def _spectra(config, frames, base_dir, source_bytes=None):
 
 
 def _images(config, frames, base_dir, output_dir, *, device=None):
+    eff_device = _resolve_preview_device(config, device)
+    pref = resolve_device_preference(eff_device)
     for key in ("mask", "correct_solid_angle", "polarization_factor"):
         if key not in config:
             raise InputError(f"Image preview requires explicit {key}", "preview_missing_correction", field=key)
@@ -272,7 +294,6 @@ def _images(config, frames, base_dir, output_dir, *, device=None):
         raise InputError("Cannot verify all detector storage dependencies", "preview_unverified_image_sources", issues=storage["issues"])
     dependencies.extend({"path": path, "role": "detector_image"} for path in storage["paths"])
     output_dir.mkdir(parents=True, exist_ok=True)
-    eff_device = config.get("device") if device is None else device
     preferred_method = get_pyfai_method(eff_device)
     fallback_method = ("no", "histogram", "cython")
     active_method = preferred_method
@@ -334,7 +355,7 @@ def _images(config, frames, base_dir, output_dir, *, device=None):
                     else:
                         integrated = integrator.integrate1d(clean_data, npt, **kwargs)
             except Exception as exc:
-                if active_method != fallback_method:
+                if active_method != fallback_method and pref != "opencl":
                     active_method = fallback_method
                     kwargs["method"] = fallback_method
                     try:
@@ -417,6 +438,7 @@ def extract_features(config: dict, frames: list[dict], base_dir: Path, output_di
     spectrum; it never falls back to reopening an unbound file. Image inputs
     keep their existing readers and do not use this argument.
     """
+    eff_device = _resolve_preview_device(config, device)
     if not isinstance(config, dict) or config.get("type") not in ("spectra", "images"):
         raise InputError("Supply preview type spectra or images", "preview_missing_config")
     axis = config.get("axis", "q_A^-1" if config["type"] == "images" else None)
@@ -438,7 +460,6 @@ def extract_features(config: dict, frames: list[dict], base_dir: Path, output_di
     max_peaks = config.get("max_peaks", 3)
     if type(max_peaks) is not int or max_peaks < 1:
         raise InputError("max_peaks must be a positive integer", "preview_invalid_config")
-    eff_device = config.get("device") if device is None and isinstance(config, dict) else device
     if config["type"] == "spectra":
         spectra, dependencies, extra = _spectra(config, frames, base_dir, source_bytes)
     else:

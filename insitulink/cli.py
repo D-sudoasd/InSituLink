@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 from .errors import InputError
-from .gpu_backend import device_context
+from .gpu_backend import device_context, resolve_device_preference
 from .storage import json_value
 
 
@@ -32,18 +32,18 @@ def main(argv=None):
     command = sub.add_parser("run", help="Run a versioned JSON experiment request")
     command.add_argument("--request", type=Path, required=True)
     command.add_argument("--output", type=Path, required=True)
-    command.add_argument("--device", choices=("auto", "gpu", "cuda", "opencl", "cpu"), default=None, help="Compute backend (default: auto discrete GPU)")
+    command.add_argument("--device", choices=("auto", "gpu", "cuda", "cupy", "opencl", "cpu"), default=None, help="Compute backend (default: auto discrete GPU)")
     command.add_argument("--no-gpu", action="store_true", help="Force multi-core CPU execution")
     for name in ("inspect", "resume"):
         command = sub.add_parser(name, help="Verify saved artifacts" if name == "inspect" else "Revalidate inputs and resume stages")
         command.add_argument("--output", type=Path, required=True)
         if name == "resume":
-            command.add_argument("--device", choices=("auto", "gpu", "cuda", "opencl", "cpu"), default=None, help="Compute backend (default: auto discrete GPU)")
+            command.add_argument("--device", choices=("auto", "gpu", "cuda", "cupy", "opencl", "cpu"), default=None, help="Compute backend (default: auto discrete GPU)")
             command.add_argument("--no-gpu", action="store_true", help="Force multi-core CPU execution")
     command = sub.add_parser("demo", help="Create and run deterministic synthetic data; thermal intentionally needs confirmation")
     command.add_argument("--case", choices=("tensile", "thermal", "multi"), required=True)
     command.add_argument("--output", type=Path, help="New example directory; default is a unique temporary directory")
-    command.add_argument("--device", choices=("auto", "gpu", "cuda", "opencl", "cpu"), default=None, help="Compute backend (default: auto discrete GPU)")
+    command.add_argument("--device", choices=("auto", "gpu", "cuda", "cupy", "opencl", "cpu"), default=None, help="Compute backend (default: auto discrete GPU)")
     command.add_argument("--no-gpu", action="store_true", help="Force multi-core CPU execution")
     command = sub.add_parser("prepare", help="Preview inputs and create an editable request; no clock is confirmed automatically")
     command.add_argument("--frames", type=Path, required=True, help="Frame CSV/XLSX/JSON table or HDF5 metadata file")
@@ -58,6 +58,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         chosen_device = "cpu" if getattr(args, "no_gpu", False) else getattr(args, "device", None)
+        resolve_device_preference(chosen_device)
         # Optional native readers may print diagnostics. Stdout is a JSON protocol.
         with redirect_stdout(sys.stderr), device_context(chosen_device):
             if args.command != "prepare":

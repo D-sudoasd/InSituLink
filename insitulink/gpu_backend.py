@@ -20,13 +20,38 @@ import numpy as np
 _DEVICE_OVERRIDE: ContextVar[str | None] = ContextVar("insitulink_device_override", default=None)
 
 _CPU_TOKENS = frozenset({"0", "false", "no", "off", "cpu", "none", "disable", "disabled"})
-_AUTO_TOKENS = frozenset({"", "1", "true", "yes", "on", "auto", "gpu"})
+_AUTO_TOKENS = frozenset({"1", "true", "yes", "on", "auto", "gpu"})
+_CUDA_TOKENS = frozenset({"cuda", "cupy"})
+_OPENCL_TOKENS = frozenset({"opencl", "cl"})
 _VALID_KINDS = frozenset({"continuous", "step"})
-_VALIDATION_ERRORS = (ValueError, TypeError, KeyError, IndexError, FileNotFoundError)
 _CL_CACHE_MAX = 8
 _CL_CACHE_LOCK = threading.RLock()
 _CUPY_LOCK = threading.RLock()
 _PYFAI_OPENCL_LOCK = threading.RLock()
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    """Return True only for CUDA/OpenCL/host out-of-memory allocation errors."""
+    if isinstance(exc, MemoryError):
+        return True
+    try:
+        import pyopencl as cl
+    except ImportError:
+        return False
+    if isinstance(exc, cl.MemoryError):
+        return True
+    if isinstance(exc, cl.Error):
+        status_code = getattr(cl, "status_code", None)
+        if status_code is None:
+            return False
+        oom_codes = {
+            code
+            for name in ("MEM_OBJECT_ALLOCATION_FAILURE", "OUT_OF_RESOURCES", "OUT_OF_HOST_MEMORY")
+            if (code := getattr(status_code, name, None)) is not None
+        }
+        code = getattr(exc, "code", None)
+        return code is not None and code in oom_codes
+    return False
 
 
 @contextmanager
@@ -70,11 +95,18 @@ class GPUBackendInfo:
 @contextmanager
 def device_context(device: str | None):
     """Temporarily override compute device selection without mutating inputs."""
+    if device is not None:
+        resolve_device_preference(device)
     token = _DEVICE_OVERRIDE.set(device)
     try:
         yield
     finally:
         _DEVICE_OVERRIDE.reset(token)
+
+
+def active_device_override() -> str | None:
+    """Return the active device_context override, if any."""
+    return _DEVICE_OVERRIDE.get()
 
 
 def auto_cpu_workers(max_workers: int = 8) -> int:
@@ -96,16 +128,22 @@ def resolve_device_preference(device: str | None = None) -> str:
                 break
     if raw is None:
         return "auto"
-    token = str(raw).strip().lower()
+    if not isinstance(raw, str):
+        raise TypeError(f"device must be a string or None, got {type(raw).__name__}")
+    token = raw.strip().lower()
+    if not token:
+        raise ValueError("device must be a non-empty string")
     if token in _CPU_TOKENS:
         return "cpu"
     if token in _AUTO_TOKENS:
         return "auto"
-    if token in {"cuda", "cupy"}:
+    if token in _CUDA_TOKENS:
         return "cupy"
-    if token in {"opencl", "cl"}:
+    if token in _OPENCL_TOKENS:
         return "opencl"
-    return "auto"
+    raise ValueError(
+        f"Unsupported device {raw!r}; expected 'auto', 'gpu', 'cuda', 'cupy', 'opencl', or 'cpu'"
+    )
 
 
 def score_opencl_device(platform: Any, device: Any) -> tuple[int, int, int, int, int]:
@@ -149,16 +187,25 @@ def select_opencl_device(
     *,
     require_fp64: bool = False,
     platforms: list[Any] | None = None,
+    raise_on_error: bool = False,
 ) -> tuple[int, int, GPUBackendInfo] | None:
     """Select the highest-ranked OpenCL GPU, preferring discrete NVIDIA RTX."""
     if platforms is None:
         try:
             import pyopencl as cl
-
+        except ImportError as exc:
+            if raise_on_error:
+                raise RuntimeError(f"Explicit OpenCL backend requested, but pyopencl import failed: {exc}") from exc
+            return None
+        try:
             platforms = list(cl.get_platforms())
             gpu_type = cl.device_type.GPU
-        except Exception:
-            return None
+        except Exception as exc:
+            if raise_on_error:
+                raise RuntimeError(f"Explicit OpenCL backend requested, but OpenCL platform query failed: {exc}") from exc
+            if isinstance(exc, (cl.Error, RuntimeError, OSError)):
+                return None
+            raise
     else:
         gpu_type = None
 
@@ -168,10 +215,22 @@ def select_opencl_device(
             devs = plat.get_devices(device_type=gpu_type) if gpu_type is not None else plat.get_devices()
         except Exception:
             continue
+        all_devs = None
+        if gpu_type is not None:
+            try:
+                all_devs = plat.get_devices()
+            except Exception:
+                all_devs = None
         for d_idx, dev in enumerate(devs):
             fp64 = _device_supports_fp64(dev)
             if require_fp64 and not fp64:
                 continue
+            plat_dev_idx = d_idx
+            if all_devs is not None:
+                for idx_all, candidate_dev in enumerate(all_devs):
+                    if candidate_dev == dev:
+                        plat_dev_idx = idx_all
+                        break
             rank = score_opencl_device(plat, dev)
             mem = int(getattr(dev, "global_mem_size", 0) or 0)
             info = GPUBackendInfo(
@@ -179,7 +238,7 @@ def select_opencl_device(
                 device_name=str(getattr(dev, "name", "OpenCL GPU")).strip(),
                 platform_name=str(getattr(plat, "name", "")).strip(),
                 platform_index=p_idx,
-                device_index=d_idx,
+                device_index=plat_dev_idx,
                 vendor_id=int(getattr(dev, "vendor_id", 0) or 0),
                 compute_units=int(getattr(dev, "max_compute_units", 0) or 0),
                 vram_total_bytes=mem,
@@ -187,7 +246,7 @@ def select_opencl_device(
                 host_unified_memory=bool(getattr(dev, "host_unified_memory", False)),
                 supports_fp64=fp64,
             )
-            candidates.append((rank, -p_idx, -d_idx, info))
+            candidates.append((rank, -p_idx, -plat_dev_idx, info))
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
@@ -196,11 +255,17 @@ def select_opencl_device(
     return best.platform_index, best.device_index, best
 
 
-def _probe_cupy() -> GPUBackendInfo | None:
+def _probe_cupy(*, strict: bool = False) -> GPUBackendInfo | None:
     try:
         import cupy as cp
-
+    except ImportError as exc:
+        if strict:
+            raise RuntimeError(f"Explicit CuPy/CUDA backend requested, but CuPy import failed: {exc}") from exc
+        return None
+    try:
         if cp.cuda.runtime.getDeviceCount() <= 0:
+            if strict:
+                raise RuntimeError("Explicit CuPy/CUDA backend requested, but no CUDA devices are available")
             return None
         dev_id = int(cp.cuda.runtime.getDevice())
         props = cp.cuda.runtime.getDeviceProperties(dev_id)
@@ -221,8 +286,12 @@ def _probe_cupy() -> GPUBackendInfo | None:
             host_unified_memory=bool(props.get("integrated", 0)),
             supports_fp64=True,
         )
-    except Exception:
-        return None
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"Explicit CuPy/CUDA backend requested, but CUDA probe failed: {exc}") from exc
+        if isinstance(exc, (RuntimeError, OSError)):
+            return None
+        raise
 
 
 def get_gpu_backend(device: str | None = None, *, require_fp64: bool = True) -> GPUBackendInfo:
@@ -230,16 +299,23 @@ def get_gpu_backend(device: str | None = None, *, require_fp64: bool = True) -> 
     pref = resolve_device_preference(device)
     if pref == "cpu":
         return GPUBackendInfo(backend="cpu", device_name="CPU (NumPy float64)")
-    if pref in {"auto", "cupy"}:
-        cupy_info = _probe_cupy()
-        if cupy_info is not None:
-            return cupy_info
-        if pref == "cupy":
-            return GPUBackendInfo(backend="cpu", device_name="CPU fallback (CuPy unavailable)")
-    if pref in {"auto", "opencl"}:
-        cl_sel = select_opencl_device(require_fp64=require_fp64)
-        if cl_sel is not None:
-            return cl_sel[2]
+    if pref == "cupy":
+        cupy_info = _probe_cupy(strict=True)
+        assert cupy_info is not None
+        return cupy_info
+    if pref == "opencl":
+        cl_sel = select_opencl_device(require_fp64=require_fp64, raise_on_error=True)
+        if cl_sel is None:
+            raise RuntimeError(
+                "Explicit OpenCL backend requested, but no suitable OpenCL GPU device was found"
+            )
+        return cl_sel[2]
+    cupy_info = _probe_cupy(strict=False)
+    if cupy_info is not None:
+        return cupy_info
+    cl_sel = select_opencl_device(require_fp64=require_fp64, raise_on_error=False)
+    if cl_sel is not None:
+        return cl_sel[2]
     return GPUBackendInfo(backend="cpu", device_name="CPU fallback")
 
 
@@ -252,6 +328,7 @@ def estimate_vram_batch_size(
     max_batch: int = 65536,
 ) -> int:
     """Dynamically size GPU batches using free VRAM (~65% budget, safely capped)."""
+    resolve_device_preference(device)
     item_b = max(1, int(bytes_per_item))
     info = get_gpu_backend(device, require_fp64=False)
     if info.backend == "cpu" or info.vram_free_bytes <= 0:
@@ -266,10 +343,14 @@ def get_pyfai_method(device: str | None = None) -> tuple[Any, ...]:
     pref = resolve_device_preference(device)
     if pref == "cpu":
         return ("no", "histogram", "cython")
-    cl_sel = select_opencl_device(require_fp64=False)
+    cl_sel = select_opencl_device(require_fp64=False, raise_on_error=(pref == "opencl"))
     if cl_sel is not None:
         plat_idx, dev_idx, _info = cl_sel
         return ("no", "csr", "opencl", (plat_idx, dev_idx))
+    if pref == "opencl":
+        raise RuntimeError(
+            "Explicit OpenCL backend requested for pyFAI, but no suitable OpenCL GPU device was found"
+        )
     return ("no", "histogram", "cython")
 
 
@@ -754,7 +835,11 @@ def _get_opencl_runtime(plat_idx: int, dev_idx: int):
         import pyopencl as cl
 
         plat = cl.get_platforms()[plat_idx]
-        dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
+        all_devs = plat.get_devices()
+        if 0 <= dev_idx < len(all_devs):
+            dev = all_devs[dev_idx]
+        else:
+            dev = plat.get_devices(device_type=cl.device_type.GPU)[dev_idx]
         ctx = cl.Context([dev])
         queue = cl.CommandQueue(ctx)
         with warnings.catch_warnings():
@@ -870,6 +955,7 @@ def batched_shape_xcorr(
     device: str | None = None,
 ) -> np.ndarray:
     """Evaluate Pearson shape correlation over a shift grid in float64 on GPU/CPU."""
+    pref = resolve_device_preference(device)
     ft_all = _as_1d_f64(feature_t, "feature_t")
     fy_all = _as_1d_f64(feature_values, "feature_values")
     if ft_all.size != fy_all.size:
@@ -909,14 +995,14 @@ def batched_shape_xcorr(
                     pos = end
                 except cp.cuda.memory.OutOfMemoryError:
                     cp.get_default_memory_pool().free_all_blocks()
-                    if cur_chunk <= 16:
+                    actual_chunk = end - pos
+                    if actual_chunk <= 16:
                         raise
-                    cur_chunk = max(16, cur_chunk // 2)
+                    cur_chunk = max(16, actual_chunk // 2)
             return out
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if pref != "auto" or not _is_oom_error(exc):
+                raise
 
     if info.backend == "opencl" and info.platform_index is not None and info.device_index is not None:
         try:
@@ -950,10 +1036,9 @@ def batched_shape_xcorr(
                 )
                 cl.enqueue_copy(queue, out, d_out).wait()
             return out
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if pref != "auto" or not _is_oom_error(exc):
+                raise
 
     # Vectorized float64 CPU fallback
     out = np.empty(sh_all.size, dtype=np.float64)
@@ -1028,6 +1113,7 @@ def batched_elastic_xcorr_dt(
     device: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate strainlink derivative cross-correlation across dt_grid on GPU/CPU."""
+    pref = resolve_device_preference(device)
     te = _as_1d_f64(t_e, "t_e")
     dfe = _as_1d_f64(de, "de")
     tf = _as_1d_f64(t_force, "t_force")
@@ -1068,14 +1154,14 @@ def batched_elastic_xcorr_dt(
                     pos = end
                 except cp.cuda.memory.OutOfMemoryError:
                     cp.get_default_memory_pool().free_all_blocks()
-                    if cur_chunk <= 16:
+                    actual_chunk = end - pos
+                    if actual_chunk <= 16:
                         raise
-                    cur_chunk = max(16, cur_chunk // 2)
+                    cur_chunk = max(16, actual_chunk // 2)
             return scores, n_used
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if pref != "auto" or not _is_oom_error(exc):
+                raise
 
     if info.backend == "opencl" and info.platform_index is not None and info.device_index is not None:
         try:
@@ -1112,10 +1198,9 @@ def batched_elastic_xcorr_dt(
                 cl.enqueue_copy(queue, scores, d_scores)
                 cl.enqueue_copy(queue, n_used, d_nused).wait()
             return scores, n_used
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if pref != "auto" or not _is_oom_error(exc):
+                raise
 
     scores = np.empty(dts.size, dtype=np.float64)
     n_used = np.empty(dts.size, dtype=np.int32)
@@ -1138,6 +1223,7 @@ def batched_exposure_stats(
     device: str | None = None,
 ) -> dict[str, np.ndarray] | None:
     """Compute exact float64 exposure-interval statistics on GPU (CuPy or OpenCL)."""
+    pref = resolve_device_preference(device)
     t_c = _as_1d_f64(t, "t")
     y_c = _as_1d_f64(y, "y")
     s_c = _as_1d_f64(starts, "starts")
@@ -1229,9 +1315,9 @@ def batched_exposure_stats(
                     pos = end
                 except cp.cuda.memory.OutOfMemoryError:
                     cp.get_default_memory_pool().free_all_blocks()
-                    if cur_chunk <= 64:
+                    if m <= 64:
                         raise
-                    cur_chunk = max(64, cur_chunk // 2)
+                    cur_chunk = max(64, m // 2)
             return {
                 "area": out_area,
                 "covered": out_cov,
@@ -1243,10 +1329,9 @@ def batched_exposure_stats(
                 "first_gap": out_fgap,
                 "first_nonfinite": out_fnf,
             }
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if pref != "auto" or not _is_oom_error(exc):
+                raise
 
     if info.backend == "opencl" and info.platform_index is not None and info.device_index is not None:
         try:
@@ -1321,10 +1406,9 @@ def batched_exposure_stats(
                 "first_gap": out_fgap,
                 "first_nonfinite": out_fnf,
             }
-        except _VALIDATION_ERRORS:
-            raise
-        except Exception:
-            pass
+        except Exception as exc:
+            if pref != "auto" or not _is_oom_error(exc):
+                raise
     return None
 
 
@@ -1375,18 +1459,25 @@ def fit_peaks_batch_gpu(
     anomalous peak count, active bounds, or non-uniform window length so the
     caller runs ``fit_peak`` as an exact fallback.
     """
+    pref = resolve_device_preference(device)
     if not isinstance(window, dict) or "lower" not in window or "upper" not in window:
         raise ValueError("window must be a dict with 'lower' and 'upper' bounds")
+    if isinstance(window["lower"], (bool, np.bool_)) or isinstance(window["upper"], (bool, np.bool_)):
+        raise ValueError("window bounds must be numeric, not boolean")
     lower_w = float(window["lower"])
     upper_w = float(window["upper"])
     if not np.isfinite(lower_w) or not np.isfinite(upper_w) or lower_w >= upper_w:
         raise ValueError("window bounds must be finite with lower < upper")
+    if isinstance(snr_min, (bool, np.bool_)):
+        raise ValueError("snr_min must be numeric, not boolean")
     snr_min_f = float(snr_min)
     if not np.isfinite(snr_min_f) or snr_min_f <= 0.0:
         raise ValueError("snr_min must be a positive finite number")
 
     n_spec = len(spectra)
     if n_spec < 8:
+        if pref in {"cupy", "opencl"}:
+            get_gpu_backend(device, require_fp64=True)
         return None
     info = get_gpu_backend(device, require_fp64=True)
     if info.backend != "cupy":
@@ -1511,7 +1602,7 @@ def fit_peaks_batch_gpu(
                 lhs = jtj + lam[:, None, None] * (scale_diag[:, :, None] * eye6)
                 try:
                     step = cp.linalg.solve(lhs, -jtr[:, :, None])[:, :, 0]
-                except Exception:
+                except np.linalg.LinAlgError:
                     break
                 cand_p = cp.clip(gp + step, glow, gupp)
                 cand_res, cand_jac = _eval_pvoigt_res_jac_cp(cp, cand_p, gx, gy, dx_rel, ln2_4)
@@ -1579,7 +1670,13 @@ def fit_peaks_batch_gpu(
                     continue
                 results[orig_i] = {**diagnostics, "center_sigma": sigma, "status": "valid", "reason": ""}
         return results
-    except _VALIDATION_ERRORS:
+    except Exception as exc:
+        if pref == "auto" and _is_oom_error(exc):
+            try:
+                import cupy as cp
+
+                cp.get_default_memory_pool().free_all_blocks()
+            except Exception:
+                pass
+            return None
         raise
-    except Exception:
-        return None

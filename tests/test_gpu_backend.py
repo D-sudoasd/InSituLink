@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 import importlib.util
+import io
+import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,8 +17,11 @@ from unittest.mock import patch
 
 import numpy as np
 
-from insitulink import cli
+from insitulink import cli, demo, workflow
 from insitulink.gpu_backend import (
+    GPUBackendInfo,
+    _is_oom_error,
+    active_device_override,
     batched_elastic_xcorr_dt,
     batched_exposure_stats,
     batched_shape_xcorr,
@@ -27,7 +34,8 @@ from insitulink.gpu_backend import (
     select_opencl_device,
 )
 from insitulink.numerics import elastic_xcorr_veto, sample_channel, sample_channel_arrays
-from insitulink.preview import extract_features
+from insitulink.preview import _images, extract_features
+from strainlink import agent as strainlink_agent
 from strainlink.time_align import elastic_xcorr_dt, resolve_event_dt
 
 
@@ -398,6 +406,366 @@ class AdversarialEdgeCaseAndConcurrencyTests(unittest.TestCase):
                 np.testing.assert_allclose(el_s, ref_el_s, rtol=1e-12, atol=1e-12)
                 np.testing.assert_array_equal(el_n, ref_el_n)
                 np.testing.assert_allclose(means, ref_means, rtol=1e-12, atol=1e-12)
+
+
+class HardenedDeviceValidationAndPropagationTests(unittest.TestCase):
+    def test_upfront_device_validation_across_apis_before_short_circuits(self):
+        t = np.linspace(0.0, 10.0, 5)
+        y = np.sin(t)
+        for bad_str in ("", "   ", "tpu", "mps"):
+            with self.assertRaises(ValueError):
+                resolve_device_preference(bad_str)
+            with self.assertRaises(ValueError):
+                with device_context(bad_str):
+                    pass
+            with self.assertRaises(ValueError):
+                get_gpu_backend(bad_str)
+            with self.assertRaises(ValueError):
+                get_pyfai_method(bad_str)
+            with self.assertRaises(ValueError):
+                batched_shape_xcorr([], [], 0.0, 1.0, [], [], [], "continuous", 1.0, device=bad_str)
+            with self.assertRaises(ValueError):
+                batched_elastic_xcorr_dt([], [], [], [], [], device=bad_str)
+            with self.assertRaises(ValueError):
+                batched_exposure_stats([], [], [], [], "continuous", 1.0, device=bad_str)
+            with self.assertRaises(ValueError):
+                fit_peaks_batch_gpu([], {"lower": 1.0, "upper": 2.0}, device=bad_str)
+            with self.assertRaises(ValueError):
+                sample_channel(t, y, [], [], device=bad_str)
+            with self.assertRaises(ValueError):
+                sample_channel_arrays(t, y, [], [], device=bad_str)
+            with self.assertRaises(ValueError):
+                elastic_xcorr_veto(t, y, 5.0, t, y, 0.0, -1.0, device=bad_str)
+            with self.assertRaises(ValueError):
+                elastic_xcorr_dt([], [], [], [], device=bad_str)
+            with self.assertRaises(ValueError):
+                extract_features({"type": "spectra", "axis": "d_A", "device": bad_str}, [], Path("."), Path("."))
+
+        for bad_type in (123, True, ["gpu"], object()):
+            with self.assertRaises(TypeError):
+                resolve_device_preference(bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                with device_context(bad_type):  # type: ignore[arg-type]
+                    pass
+            with self.assertRaises(TypeError):
+                batched_shape_xcorr([], [], 0.0, 1.0, [], [], [], "continuous", 1.0, device=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                batched_elastic_xcorr_dt([], [], [], [], [], device=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                batched_exposure_stats([], [], [], [], "continuous", 1.0, device=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                fit_peaks_batch_gpu([], {"lower": 1.0, "upper": 2.0}, device=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                sample_channel(t, y, [], [], device=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                elastic_xcorr_veto(t, y, 5.0, t, y, 0.0, -1.0, device=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                elastic_xcorr_dt([], [], [], [], device=bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                extract_features({}, [], Path("."), Path("."), device=bad_type)  # type: ignore[arg-type]
+
+        # Invalid env var raises upfront in CLI, agent, and resolve_event_dt short-circuits
+        with patch.dict(os.environ, {"INSITULINK_DEVICE": "bogus"}):
+            with self.assertRaises(ValueError):
+                resolve_device_preference()
+            with self.assertRaises(ValueError):
+                resolve_event_dt(t, y, t, 0, load_status="missing")
+            with self.assertRaises(ValueError):
+                strainlink_agent.main(["align", "--demo", "heps_id07_eiger"])
+            with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["inspect", "--output", tmp]), 2)
+
+        # Blank env var falls back cleanly to default "auto" (or next valid env var)
+        with patch.dict(os.environ, {"INSITULINK_DEVICE": "   ", "STRAINLINK_DEVICE": "cpu", "SYNRAD_GPU": ""}):
+            self.assertEqual(resolve_device_preference(), "cpu")
+
+    def test_explicit_device_probe_failure_raises_instead_of_cpu_fallback(self):
+        with patch("cupy.cuda.runtime.getDeviceCount", return_value=0):
+            with self.assertRaises(RuntimeError):
+                get_gpu_backend("cupy")
+            with self.assertRaises(RuntimeError):
+                get_gpu_backend("cuda")
+            # Auto still falls back gracefully when CUDA has 0 devices
+            with patch("insitulink.gpu_backend.select_opencl_device", return_value=None):
+                self.assertEqual(get_gpu_backend("auto").backend, "cpu")
+
+        with patch("cupy.cuda.runtime.getDeviceCount", side_effect=RuntimeError("CUDA error")):
+            with self.assertRaises(RuntimeError):
+                get_gpu_backend("cupy")
+            with patch("insitulink.gpu_backend.select_opencl_device", return_value=None):
+                self.assertEqual(get_gpu_backend("auto").backend, "cpu")
+
+        with patch("insitulink.gpu_backend.select_opencl_device", return_value=None):
+            with self.assertRaises(RuntimeError):
+                get_gpu_backend("opencl")
+            with self.assertRaises(RuntimeError):
+                get_pyfai_method("opencl")
+            self.assertEqual(get_pyfai_method("auto"), ("no", "histogram", "cython"))
+
+    def test_non_oom_kernel_errors_propagate_while_auto_oom_falls_back(self):
+        t = np.linspace(0.0, 40.0, 81)
+        y = np.sin(0.2 * t)
+        shifts = np.linspace(-2.0, 2.0, 11)
+        de = np.diff(y)
+        starts = np.linspace(1.0, 30.0, 10)
+        ends = starts + 0.5
+        ref = batched_shape_xcorr(t, y, 0.0, 40.0, shifts, t, y, "continuous", 1.0, device="cpu")
+
+        # Non-OOM RuntimeError must propagate even in "auto" mode and never be swallowed
+        with patch("insitulink.gpu_backend._shape_xcorr_vectorized_xp", side_effect=ZeroDivisionError("unexpected")):
+            for mode in ("cupy", "auto"):
+                with self.assertRaises(ZeroDivisionError):
+                    batched_shape_xcorr(t, y, 0.0, 40.0, shifts, t, y, "continuous", 1.0, device=mode)
+
+        with patch("insitulink.gpu_backend._elastic_deriv_xcorr_xp", side_effect=RuntimeError("kernel bug")):
+            for mode in ("cupy", "auto"):
+                with self.assertRaises(RuntimeError):
+                    batched_elastic_xcorr_dt(t, de, t, y, shifts, min_points=4, device=mode)
+
+        with patch("insitulink.gpu_backend._get_cupy_exposure_kernel", side_effect=RuntimeError("nvrtc bug")):
+            for mode in ("cupy", "auto"):
+                with self.assertRaises(RuntimeError):
+                    batched_exposure_stats(t, y, starts, ends, "continuous", 1.0, device=mode)
+
+        # OpenCL non-OOM error must propagate on explicit "opencl" and "auto"
+        with patch("insitulink.gpu_backend._get_opencl_runtime", side_effect=RuntimeError("cl build bug")):
+            with self.assertRaises(RuntimeError):
+                batched_shape_xcorr(t, y, 0.0, 40.0, shifts, t, y, "continuous", 1.0, device="opencl")
+            with patch("insitulink.gpu_backend._probe_cupy", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    batched_shape_xcorr(t, y, 0.0, 40.0, shifts, t, y, "continuous", 1.0, device="auto")
+
+        # OOM falls back to CPU in "auto" mode, but propagates when device="cupy" is explicit
+        from insitulink import gpu_backend as gb
+
+        orig_xcorr_xp = gb._shape_xcorr_vectorized_xp
+
+        def _oom_on_gpu(xp, *args, **kwargs):
+            if xp is not np:
+                raise MemoryError("OOM")
+            return orig_xcorr_xp(xp, *args, **kwargs)
+
+        with patch("insitulink.gpu_backend._shape_xcorr_vectorized_xp", side_effect=_oom_on_gpu):
+            with self.assertRaises(MemoryError):
+                batched_shape_xcorr(t, y, 0.0, 40.0, shifts, t, y, "continuous", 1.0, device="cupy")
+            got = batched_shape_xcorr(t, y, 0.0, 40.0, shifts, t, y, "continuous", 1.0, device="auto")
+            np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+        with patch("insitulink.gpu_backend._get_cupy_exposure_kernel", side_effect=MemoryError("OOM")):
+            with self.assertRaises(MemoryError):
+                batched_exposure_stats(t, y, starts, ends, "continuous", 1.0, device="cupy")
+            self.assertIsNone(batched_exposure_stats(t, y, starts, ends, "continuous", 1.0, device="auto"))
+
+    def test_device_context_overrides_features_device_while_validating_config(self):
+        rng = np.random.default_rng(123)
+        x = np.linspace(1.85, 2.15, 201)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            frames = []
+            files = []
+            for i in range(10):
+                z = (x - 2.0) / 0.02
+                y = 10.0 + 100.0 * np.exp(-4.0 * np.log(2.0) * z * z) + rng.normal(0.0, 0.1, x.size)
+                sp = base / f"spec_{i:02d}.csv"
+                np.savetxt(sp, np.c_[x, y], delimiter=",")
+                frames.append({"source_file": None, "dataset": None, "frame_index": i, "t_mid_s": 1.0 + i})
+                files.append({"frame_index": i, "path": sp.name})
+            cfg = {
+                "type": "spectra",
+                "axis": "d_A",
+                "device": "cupy",
+                "files": files,
+                "baseline_frames": [0, 1, 2],
+                "windows": [{"id": "p1", "lower": 1.92, "upper": 2.08}],
+            }
+            # device_context("cpu") overrides features.device="cupy" without importing cupy
+            with device_context("cpu"):
+                self.assertEqual(active_device_override(), "cpu")
+                with patch.dict(sys.modules, {"cupy": None}):
+                    res = extract_features(cfg, frames, base, base / "out_cpu")
+                self.assertTrue(all(res["signals"][0]["valid"]))
+                # Explicit function argument still overrides device_context
+                with patch.dict(sys.modules, {"cupy": None}):
+                    with self.assertRaises(RuntimeError):
+                        extract_features(cfg, frames, base, base / "out_explicit", device="cupy")
+                # Invalid features.device is still validated upfront under device_context("cpu")
+                with self.assertRaises(ValueError):
+                    extract_features({**cfg, "device": "vulkan"}, frames, base, base / "out_bad")
+
+            # Full workflow.run with features.device="cupy" inside device_context("cpu")
+            demo_dir = base / "demo_case"
+            req_path = demo.create_demo("tensile", demo_dir)
+            req_data = json.loads(req_path.read_text(encoding="utf-8"))
+            req_frames = []
+            req_files = []
+            with (demo_dir / "frames.csv").open("r", encoding="utf-8") as fh:
+                import csv
+
+                for row in csv.DictReader(fh):
+                    idx = int(row["frame_index"])
+                    if idx >= 10:
+                        break
+                    sp_name = f"wf_spec_{idx:02d}.csv"
+                    z = (x - (2.0 + float(row["eps_hkl"]))) / 0.02
+                    y = 10.0 + 100.0 * np.exp(-4.0 * np.log(2.0) * z * z)
+                    np.savetxt(demo_dir / sp_name, np.c_[x, y], delimiter=",")
+                    req_files.append({"frame_index": idx, "path": sp_name})
+                    req_frames.append(row)
+            req_data["features"] = {
+                "type": "spectra",
+                "axis": "d_A",
+                "device": "cupy",
+                "files": req_files,
+                "windows": [{"id": "p1", "lower": 1.92, "upper": 2.08}],
+            }
+            custom_req = demo_dir / "experiment_features.json"
+            custom_req.write_text(json.dumps(req_data), encoding="utf-8")
+            with device_context("cpu"), patch.dict(sys.modules, {"cupy": None}):
+                wf_res = workflow.run(custom_req, base / "wf_out")
+            self.assertEqual(wf_res["status"], "completed")
+
+            # _images respects device_context("cpu") over config["device"]="opencl"
+            img_cfg = {
+                "type": "images",
+                "device": "opencl",
+                "mask": None,
+                "correct_solid_angle": False,
+                "polarization_factor": None,
+                "geometry": "missing.poni",
+            }
+            with device_context("cpu"):
+                with patch("insitulink.preview.resolve_device_preference", wraps=resolve_device_preference) as spy_res:
+                    with self.assertRaises(Exception):
+                        _images(img_cfg, frames[:2], base, base / "img_out")
+                    called_args = [c.args[0] for c in spy_res.call_args_list if c.args]
+                    self.assertIn("cpu", called_args)
+
+    def test_fit_peaks_batch_gpu_explicit_backend_probed_below_min_batch(self):
+        x = np.linspace(1.9, 2.1, 41)
+        y = np.exp(-((x - 2.0) / 0.02) ** 2)
+        small_spectra = [(x, y)] * 4
+        window = {"lower": 1.9, "upper": 2.1}
+
+        with patch.dict(sys.modules, {"cupy": None}):
+            with self.assertRaises(RuntimeError):
+                fit_peaks_batch_gpu(small_spectra, window, device="cupy")
+            with self.assertRaises(RuntimeError):
+                fit_peaks_batch_gpu(small_spectra, window, device="cuda")
+            self.assertIsNone(fit_peaks_batch_gpu(small_spectra, window, device="auto"))
+            self.assertIsNone(fit_peaks_batch_gpu(small_spectra, window, device="cpu"))
+
+        with patch("insitulink.gpu_backend.select_opencl_device", return_value=None):
+            with self.assertRaises(RuntimeError):
+                fit_peaks_batch_gpu(small_spectra, window, device="opencl")
+
+    def test_cupy_oom_chunk_halving_clamps_to_remaining_slice(self):
+        class _FakeOOM(MemoryError):
+            pass
+
+        fake_pool = SimpleNamespace(free_all_blocks=lambda: None)
+        fake_cp = SimpleNamespace(
+            cuda=SimpleNamespace(memory=SimpleNamespace(OutOfMemoryError=_FakeOOM)),
+            get_default_memory_pool=lambda: fake_pool,
+            asarray=lambda a, **_kw: np.asarray(a),
+            empty=lambda n, **_kw: np.empty(n),
+            asnumpy=lambda a: np.asarray(a),
+            float64=np.float64,
+            int32=np.int32,
+        )
+        fake_info = GPUBackendInfo(backend="cupy", device_name="FakeRTX")
+
+        t = np.linspace(0.0, 40.0, 81)
+        y = np.sin(0.2 * t)
+        de = np.diff(y)
+        shifts64 = np.linspace(-2.0, 2.0, 64)
+        ref_xcorr = batched_shape_xcorr(t, y, 0.0, 40.0, shifts64, t, y, "continuous", 1.0, device="cpu")
+
+        with (
+            patch.dict(sys.modules, {"cupy": fake_cp}),
+            patch("insitulink.gpu_backend.get_gpu_backend", return_value=fake_info),
+            patch("insitulink.gpu_backend.estimate_vram_batch_size", return_value=65536),
+        ):
+            xcorr_sizes: list[int] = []
+
+            def _oom_xcorr(_xp, _ft, _fy, sh_slice, *_args):
+                xcorr_sizes.append(len(sh_slice))
+                raise _FakeOOM("OOM")
+
+            with patch("insitulink.gpu_backend._shape_xcorr_vectorized_xp", side_effect=_oom_xcorr):
+                with self.assertRaises(_FakeOOM):
+                    batched_shape_xcorr(t, y, 0.0, 40.0, shifts64, t, y, "continuous", 1.0, device="cupy")
+            self.assertEqual(xcorr_sizes, [64, 32, 16])
+
+            # Partial recovery at chunk=32 returns exact CPU result without duplicate retries
+            from insitulink import gpu_backend as gb
+
+            orig_xcorr = gb._shape_xcorr_vectorized_xp
+            rec_sizes: list[int] = []
+
+            def _oom_above_32(xp, ft, fy, sh_slice, *args):
+                rec_sizes.append(len(sh_slice))
+                if len(sh_slice) > 32:
+                    raise _FakeOOM("OOM")
+                return orig_xcorr(np, ft, fy, sh_slice, *args)
+
+            with patch("insitulink.gpu_backend._shape_xcorr_vectorized_xp", side_effect=_oom_above_32):
+                got_xcorr = batched_shape_xcorr(t, y, 0.0, 40.0, shifts64, t, y, "continuous", 1.0, device="cupy")
+            self.assertEqual(rec_sizes, [64, 32, 32])
+            np.testing.assert_allclose(got_xcorr, ref_xcorr, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+            el_sizes: list[int] = []
+
+            def _oom_elastic(_xp, _te, _dfe, _tf, _ff, dt_slice, _min_pts):
+                el_sizes.append(len(dt_slice))
+                raise _FakeOOM("OOM")
+
+            with patch("insitulink.gpu_backend._elastic_deriv_xcorr_xp", side_effect=_oom_elastic):
+                with self.assertRaises(_FakeOOM):
+                    batched_elastic_xcorr_dt(t, de, t, y, shifts64, min_points=4, device="cupy")
+            self.assertEqual(el_sizes, [64, 32, 16])
+
+            starts128 = np.linspace(1.0, 30.0, 128)
+            ends128 = starts128 + 0.5
+            exp_sizes: list[int] = []
+
+            def _oom_exp_kernel(_grid, _block, k_args):
+                exp_sizes.append(int(k_args[5]))
+                raise _FakeOOM("OOM")
+
+            with patch("insitulink.gpu_backend._get_cupy_exposure_kernel", return_value=_oom_exp_kernel):
+                with self.assertRaises(_FakeOOM):
+                    batched_exposure_stats(t, y, starts128, ends128, "continuous", 1.0, device="cupy")
+            self.assertEqual(exp_sizes, [128, 64])
+
+            exp_sizes_small: list[int] = []
+
+            def _oom_exp_small(_grid, _block, k_args):
+                exp_sizes_small.append(int(k_args[5]))
+                raise _FakeOOM("OOM")
+
+            with patch("insitulink.gpu_backend._get_cupy_exposure_kernel", return_value=_oom_exp_small):
+                with self.assertRaises(_FakeOOM):
+                    batched_exposure_stats(t, y, starts128[:60], ends128[:60], "continuous", 1.0, device="cupy")
+            self.assertEqual(exp_sizes_small, [60])
+
+    def test_is_oom_error_ignores_none_status_codes(self):
+        class _FakeCLError(Exception):
+            def __init__(self, code=None):
+                self.code = code
+
+        class _FakeCLMemoryError(_FakeCLError):
+            pass
+
+        fake_cl = SimpleNamespace(
+            Error=_FakeCLError,
+            MemoryError=_FakeCLMemoryError,
+            status_code=SimpleNamespace(MEM_OBJECT_ALLOCATION_FAILURE=-4),
+        )
+        with patch.dict(sys.modules, {"pyopencl": fake_cl}):
+            self.assertFalse(_is_oom_error(_FakeCLError(code=None)))
+            self.assertFalse(_is_oom_error(_FakeCLError(code=-99)))
+            self.assertTrue(_is_oom_error(_FakeCLError(code=-4)))
+            self.assertTrue(_is_oom_error(_FakeCLMemoryError()))
 
 
 if __name__ == "__main__":
